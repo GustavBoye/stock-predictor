@@ -1,0 +1,490 @@
+{% macro live_panel(p, heading) %}
+        <section class="results-section live-section" id="{{ p }}-live" hidden>
+          <div class="results-heading">
+            <div><span class="section-kicker" id="{{ p }}-kicker">LIVE · TRAINING</span><h2 id="{{ p }}-title">{{ heading }}</h2></div>
+            <button class="secondary-button" type="button" id="{{ p }}-cancel">Stop</button>
+          </div>
+          <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Training progress"><div class="progress-fill" id="{{ p }}-progress-fill"></div></div>
+          <p id="{{ p }}-progress-text" class="progress-text">Starting…</p>
+          <div class="summary-grid" aria-live="polite">
+            <article class="summary-card"><span>NETWORKS TRAINED</span><strong id="{{ p }}-networks">0</strong><small>One network per ensemble member · all stocks at once</small></article>
+            <article class="summary-card"><span>TIME</span><strong id="{{ p }}-time">0s</strong><small id="{{ p }}-eta">Estimating…</small></article>
+            <article class="summary-card"><span>NOW TRAINING</span><strong id="{{ p }}-epoch">—</strong><small id="{{ p }}-epoch-detail">Waiting for the first epoch</small></article>
+            <article class="summary-card"><span>AVG EARLY-STOP EPOCH</span><strong id="{{ p }}-stop">—</strong><small>Where validation loss stopped improving</small></article>
+          </div>
+          <div class="table-panel chart-panel">
+            <div class="table-toolbar"><div><h3>Is validation loss still improving?</h3><p>Validation loss is the error on the 20% of examples this member never trains on. When it stops falling and starts rising, the member is overfitting — training stops once that has lasted <em>patience</em> epochs, and the weights from the best epoch are kept.</p></div></div>
+            <div id="{{ p }}-meter" class="stop-meter"><p class="chart-empty">Waiting for the first epoch…</p></div>
+          </div>
+          <div class="table-panel chart-panel">
+            <div class="table-toolbar"><div><h3 id="{{ p }}-loss-title">Validation loss per epoch</h3><p>Lower is better; about 1.00 means no better than predicting the average change. The red band marks epochs since the best one — if it grows, the model is getting worse.</p></div></div>
+            <div class="chart-legend"><span><i style="background:#1d2b32"></i>Validation loss: member training now</span><span><i style="background:#5388d7"></i>Validation loss: finished members</span><span><i style="background:#dd9b35"></i>Best epoch (weights kept)</span><span>Dashed grey/blue = training loss</span></div>
+            <div id="{{ p }}-loss" class="chart-box chart-pad"><p class="chart-empty">The curve appears after the first epoch.</p></div>
+            <div id="{{ p }}-epochlog" class="epoch-log"></div>
+          </div>
+          <div class="table-panel chart-panel">
+            <div class="table-toolbar"><div><h3>Ensemble members</h3><p>Each member draws its own random architecture and its own random validation set. <strong>Stop &amp; keep best</strong> ends a member early and keeps its best weights; <strong>Discard</strong> drops it from the ensemble. The result below updates every time a member finishes.</p></div></div>
+            <div id="{{ p }}-members" class="member-list"></div>
+          </div>
+        </section>
+{% endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f7f5">
+  <title>Market Lens — Stock Forecasts</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2314a879'/%3E%3Ctext x='16' y='22' font-size='17' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='700'%3EM%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='charts.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="Market Lens home">
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <span>market<span class="brand-light">lens</span></span>
+      </a>
+      <div class="sidebar-caption">YOUR WORKSPACE</div>
+      <nav class="side-nav" aria-label="Workspace">
+        <button class="side-link active" type="button" data-view="dashboard"><span class="side-icon">▦</span> Workflow</button>
+        <button class="side-link" type="button" data-view="information"><span class="side-icon">ⓘ</span> Project information</button>
+      </nav>
+      <div class="sidebar-note">
+        <span class="live-dot"></span>
+        <span>Yahoo Finance<br><small id="sidebar-cache">Local history cache</small></span>
+      </div>
+      <div class="sidebar-bottom">
+        <span class="sidebar-caption">YOUR MODEL</span>
+        <div id="sidebar-model" class="model-chip">Joint conv ensemble</div>
+        <p>Research estimates only. Not financial advice.</p>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div class="breadcrumb">Market Lens <span>/</span> <strong id="breadcrumb-page">Step 1 · Data</strong></div>
+        <div class="data-status"><span class="status-dot"></span> Yahoo Finance · daily prices</div>
+      </header>
+      <nav class="workflow-steps" aria-label="Model workflow steps">
+        <button type="button" class="workflow-step active" data-step-view="dashboard"><span>1</span><strong>Data</strong><small>Stocks &amp; saved history</small></button>
+        <button type="button" class="workflow-step" data-step-view="settings"><span>2</span><strong>Define models</strong><small>Inputs &amp; architecture</small></button>
+        <button type="button" class="workflow-step" data-step-view="evaluation"><span>3</span><strong>Evaluate</strong><small>Hidden-months test</small></button>
+        <button type="button" class="workflow-step" data-step-view="final"><span>4</span><strong>Train final</strong><small>All data · forecasts</small></button>
+      </nav>
+
+      <!-- ============================== STEP 1 -->
+      <section class="view-panel active" id="view-dashboard" aria-labelledby="page-title">
+        <section class="intro">
+          <div>
+            <div class="eyebrow"><span class="eyebrow-line"></span> STEP 1 · YOUR MARKET DATA</div>
+            <h1 id="page-title">Choose your stocks.<br><span>Saved data loads instantly.</span></h1>
+            <p class="intro-copy">Prices you have fetched before are kept on this computer and loaded automatically. Click any stock below to check its data.</p>
+          </div>
+          <div class="market-badge"><span class="market-pulse"></span><span>Local data cache</span><small id="cache-badge">Checking saved market data…</small></div>
+        </section>
+
+        <section class="control-panel" aria-labelledby="controls-title">
+          <div class="panel-heading">
+            <div>
+              <span class="section-kicker">WATCHLIST</span>
+              <h2 id="controls-title">Your stocks</h2>
+            </div>
+            <span id="watchlist-count" class="panel-step"></span>
+          </div>
+          <label class="ticker-field" for="tickers">
+            <span>STOCK SYMBOLS</span>
+            <textarea id="tickers" name="tickers" rows="3" autocomplete="off" spellcheck="false" aria-describedby="ticker-help">{{ tickers|join(", ") }}</textarea>
+            <small id="ticker-help">Separate with commas. All stocks are fed into one model together, as in your original notebook.</small>
+          </label>
+          <div class="control-actions">
+            <label class="setting-field data-period-field"><span>HISTORY TO USE</span><select id="period"><option value="1y">1 year</option><option value="2y">2 years</option><option value="5y" selected>5 years</option><option value="10y">10 years</option></select></label>
+            <button class="run-button" type="button" id="fetch-data">
+              <span class="button-icon" aria-hidden="true">↓</span>
+              <span class="button-label">Fetch missing data</span>
+            </button>
+          </div>
+          <div id="data-banner" class="verdict" role="status" hidden></div>
+          <div id="request-status" class="request-status" role="status" aria-live="polite"></div>
+          <div id="fetch-failures" class="failure-list" hidden></div>
+        </section>
+
+        <section class="results-section" aria-labelledby="data-results-title">
+          <div class="results-heading">
+            <div><span class="section-kicker">SAVED PRICE HISTORY</span><h2 id="data-results-title">Your data</h2></div>
+            <span id="fetch-count" class="result-count">Checking…</span>
+          </div>
+          <div class="table-panel">
+            <div class="table-toolbar"><div><h3>Data readiness</h3><p>Click a stock to see its price chart and data checks.</p></div><span class="table-unit">SAVED LOCALLY</span></div>
+            <div class="table-scroll"><table>
+              <thead><tr><th>STOCK</th><th>DAILY ROWS</th><th>FIRST DATE</th><th>LAST PRICE</th><th>UPDATED</th><th>STATUS</th></tr></thead>
+              <tbody id="fetch-body"><tr class="empty-row"><td colspan="6"><span class="empty-mark">✳</span><strong>Checking saved data…</strong></td></tr></tbody>
+            </table></div>
+          </div>
+
+          <div class="table-panel chart-panel data-preview" id="data-preview" hidden>
+            <div class="table-toolbar">
+              <div><h3 id="preview-title">Stock</h3><p id="preview-subtitle">Saved daily prices</p></div>
+              <button class="text-button" type="button" id="preview-close">Close ✕</button>
+            </div>
+            <div class="preview-grid">
+              <div>
+                <div class="chart-legend"><span><i style="background:#5388d7"></i>Close</span><span><i style="background:#c9dbf3"></i>Daily high–low range</span></div>
+                <div id="preview-price" class="chart-box"></div>
+                <div class="chart-legend"><span><i style="background:#8a999c"></i>Volume</span></div>
+                <div id="preview-volume" class="chart-box"></div>
+              </div>
+              <div>
+                <h4 class="preview-heading">Data checks</h4>
+                <ul id="preview-checks" class="check-list"></ul>
+                <h4 class="preview-heading">Most recent days</h4>
+                <div class="table-scroll"><table class="compact-table">
+                  <thead><tr><th>DATE</th><th>HIGH</th><th>LOW</th><th>CLOSE</th><th>VOLUME</th></tr></thead>
+                  <tbody id="preview-recent"></tbody>
+                </table></div>
+              </div>
+            </div>
+          </div>
+        </section>
+        <div class="step-nav"><span></span><button class="run-button" type="button" data-next-step="settings">Next: define models <span aria-hidden="true">→</span></button></div>
+      </section>
+
+      <!-- ============================== STEP 2 -->
+      <section class="view-panel settings-view" id="view-settings" aria-labelledby="settings-title" hidden>
+        <section class="intro settings-intro">
+          <div>
+            <div class="eyebrow"><span class="eyebrow-line"></span> STEP 2 · THE ENSEMBLE</div>
+            <h1 id="settings-title">One network sees<br><span>every stock at once.</span></h1>
+            <p class="intro-copy">Like your original notebook: all stocks’ prices and volumes are input channels, and each network predicts every stock’s future change together.</p>
+          </div>
+          <span class="saved-badge"><span class="saved-check">✓</span> Settings save on this device</span>
+        </section>
+        <div class="settings-layout">
+          <div class="settings-main">
+            <section class="settings-card">
+              <div class="settings-card-title"><span class="settings-icon mint-icon">01</span><div><h2>What should it predict?</h2><p>The change from today’s close, for every stock.</p></div></div>
+              <div class="option-grid">
+                <label class="choice-card"><input type="radio" name="target-type" value="average" checked><span class="choice-radio"></span><span><strong>Average price</strong><small>Average close over the forecast window minus today’s close — what the notebook predicted.</small></span></label>
+                <label class="choice-card"><input type="radio" name="target-type" value="final"><span class="choice-radio"></span><span><strong>Final day close</strong><small>Close on the last day of the window. Gives exact buy-and-hold returns in the test.</small></span></label>
+              </div>
+              <div class="settings-grid spaced">
+                <label class="setting-field"><span>FORECAST WINDOW</span><select id="horizon"><option value="5">5 trading days</option><option value="10">10 trading days</option><option value="20">20 trading days</option><option value="32" selected>32 trading days (notebook)</option><option value="60">60 trading days</option></select></label>
+              </div>
+            </section>
+
+            <section class="settings-card">
+              <div class="settings-card-title"><span class="settings-icon blue-icon">02</span><div><h2>What the network sees</h2><p>Every selected field of every stock becomes one input channel. Each window is min-max scaled per channel, as in the notebook.</p></div></div>
+              <div class="field-checks">
+                <label class="refresh-option"><input type="checkbox" checked disabled data-field="close"><span class="custom-check"></span><span>Close<small>Always included</small></span></label>
+                <label class="refresh-option"><input type="checkbox" checked data-field="volume"><span class="custom-check"></span><span>Volume</span></label>
+                <label class="refresh-option"><input type="checkbox" checked data-field="high"><span class="custom-check"></span><span>High</span></label>
+                <label class="refresh-option"><input type="checkbox" checked data-field="low"><span class="custom-check"></span><span>Low</span></label>
+              </div>
+              <div class="settings-grid spaced">
+                <label class="setting-field"><span>CONTEXT WINDOWS (TRADING DAYS)</span><input id="context-windows" value="32" inputmode="numeric" autocomplete="off"><small>How many past days each example shows. Comma-separated, 8–120, up to 5; a separate ensemble per window. Notebook: 32.</small><small id="context-warning" class="field-error" hidden></small></label>
+                <label class="refresh-option align-end"><input type="checkbox" id="augment-inverted" checked><span class="custom-check"></span><span>Add mirrored copies<small>The notebook’s “inverted” trick: every example is also added upside-down (prices flipped, target negated), doubling the training data.</small></span></label>
+              </div>
+              <p id="channel-summary" class="inline-explainer"></p>
+            </section>
+
+            <section class="settings-card">
+              <div class="settings-card-title"><span class="settings-icon lilac-icon">03</span><div><h2>Ensemble architecture</h2><p>Each member draws its own architecture at random from these ranges, like <code>build_model()</code> in your notebook. Defaults are the notebook’s ranges.</p></div></div>
+              <div class="settings-grid">
+                <label class="setting-field"><span>ENSEMBLE MEMBERS PER WINDOW</span><input id="ensemble-members" type="number" min="1" max="20" step="1" value="5" inputmode="numeric"><small>1–20 networks; the forecast is their average.</small></label>
+                <label class="refresh-option align-end"><input type="checkbox" id="randomize-architecture" checked><span class="custom-check"></span><span>Random architecture per member<small>Off = every member uses the middle of each range.</small></span></label>
+              </div>
+              <div class="range-grid">
+                <div class="range-field"><span>SPATIAL DROPOUT</span><div><input id="spatial-dropout-min" type="number" min="0" max="0.95" step="0.05" value="0.4"><em>to</em><input id="spatial-dropout-max" type="number" min="0" max="0.95" step="0.05" value="0.85"></div><small>Switches off whole input channels (e.g. one stock’s volume) while training.</small></div>
+                <div class="range-field"><span>DROPOUT</span><div><input id="dropout-min" type="number" min="0" max="0.9" step="0.05" value="0.1"><em>to</em><input id="dropout-max" type="number" min="0" max="0.9" step="0.05" value="0.7"></div><small>Used after the input and between dense layers.</small></div>
+                <div class="range-field"><span>SEPARABLE CONV BLOCKS</span><div><input id="conv-blocks-min" type="number" min="1" max="5" step="1" value="2"><em>to</em><input id="conv-blocks-max" type="number" min="1" max="5" step="1" value="4"></div><small>Each halves the time axis: SeparableConv1D → LayerNorm → GELU.</small></div>
+                <div class="range-field"><span>DENSE UNITS</span><div><input id="dense-units-min" type="number" min="4" max="256" step="4" value="16"><em>to</em><input id="dense-units-max" type="number" min="4" max="256" step="4" value="64"></div><small>Size of the dense layers that combine all channels.</small></div>
+              </div>
+              <h4 class="preview-heading design-heading">Design the convolutions</h4>
+              <div class="preset-row">
+                <button class="secondary-button" type="button" data-preset="notebook">Your notebook’s design</button>
+                <button class="secondary-button" type="button" data-preset="fast">Fast design (suggested)</button>
+                <span class="preset-hint">Presets only change the options on this card and the patience.</span>
+              </div>
+              <div class="settings-grid spaced">
+                <label class="setting-field"><span>FILTERS PER CONV BLOCK</span><select id="conv-width"><option value="0" selected>Same as input channels (notebook)</option><option value="16">16</option><option value="32">32</option><option value="64">64</option><option value="128">128</option></select><small>The 1×1 convolution in each block mixes channels. With many stocks this is where almost all parameters and compute go — fewer filters make a block far cheaper.</small></label>
+                <label class="setting-field"><span>KERNEL SIZE (DAYS)</span><select id="kernel-size"><option value="3" selected>3 days (notebook)</option><option value="5">5 days</option><option value="7">7 days</option></select><small>How many neighbouring days each filter looks at.</small></label>
+                <label class="setting-field"><span>STRIDE</span><select id="stride"><option value="2" selected>2 — halves the days each block (notebook)</option><option value="1">1 — keeps all days</option></select><small>Stride 1 keeps more detail but makes everything after it more expensive.</small></label>
+                <label class="refresh-option align-end"><input type="checkbox" id="input-dropout-enabled" checked><span class="custom-check"></span><span>Dropout on the raw input<small>The element-wise dropout right after spatial dropout. Costly on many channels; turning it off keeps channel dropout.</small></span></label>
+              </div>
+              <small id="arch-warning" class="field-error" hidden></small>
+              <div id="arch-diagram" class="arch-diagram" aria-label="Network architecture"></div>
+              <div class="sample-row"><button class="secondary-button" type="button" id="draw-samples">Show 3 example members</button></div>
+              <ul id="arch-samples" class="sample-list"></ul>
+            </section>
+
+            <section class="settings-card" id="shape-card">
+              <div class="settings-card-title"><span class="settings-icon blue-icon">3b</span><div><h2>Network shape &amp; speed</h2><p>The exact layers of one ensemble member, with their output shapes, parameters and compute. Updates as you change the design above.</p></div></div>
+              <div class="shape-toolbar">
+                <div class="segmented" role="group" aria-label="Which architecture to show">
+                  <button type="button" class="seg active" data-show="middle">Typical (middle of ranges)</button>
+                  <button type="button" class="seg" data-show="random">Random draw</button>
+                </div>
+                <button class="secondary-button" type="button" id="measure-speed">Measure speed on this computer</button>
+              </div>
+              <p id="shape-error" class="field-error" hidden></p>
+              <div id="shape-cards" class="meter-cards"></div>
+              <div class="table-scroll shape-scroll"><table class="shape-table">
+                <thead><tr><th>LAYER</th><th>OUTPUT SHAPE (CHANNELS × DAYS)</th><th>PARAMETERS</th><th>SHARE OF COMPUTE</th></tr></thead>
+                <tbody id="shape-body"></tbody>
+              </table></div>
+              <div id="speed-panel" class="speed-panel"></div>
+            </section>
+
+            <section class="settings-card">
+              <div class="settings-card-title"><span class="settings-icon amber-icon">04</span><div><h2>Training</h2><p>Each member trains on its own random split and stops when validation loss stops improving (best weights restored), with the learning rate halved on plateaus, as in the notebook.</p></div></div>
+              <div class="settings-grid">
+                <label class="setting-field"><span>VALIDATION PER MEMBER</span><select id="validation-fraction"><option value="0.1">10% random</option><option value="0.2" selected>20% random</option><option value="0.3">30% random</option><option value="0.35">35% random (notebook size)</option></select><small>A fresh random sample for every member.</small></label>
+                <label class="setting-field"><span>EARLY-STOP PATIENCE</span><select id="patience"><option value="4">4 epochs</option><option value="8">8 epochs</option><option value="16" selected>16 epochs</option><option value="32">32 epochs (notebook)</option></select></label>
+                <label class="setting-field"><span>MAX EPOCHS</span><select id="max-epochs"><option value="30">30</option><option value="60">60</option><option value="100" selected>100</option><option value="200">200</option></select></label>
+                <label class="setting-field"><span>BATCH SIZE</span><select id="batch-size"><option value="6">6 (notebook, slow)</option><option value="16">16</option><option value="32" selected>32</option><option value="64">64 · fastest</option></select></label>
+                <label class="setting-field"><span>LEARNING RATE (ADAMW)</span><select id="learning-rate"><option value="0.0003">0.0003</option><option value="0.001" selected>0.001 (notebook)</option><option value="0.003">0.003</option></select></label>
+                <label class="setting-field"><span>AUTO-SKIP WEAK MEMBERS</span><select id="skip-threshold"><option value="0" selected>Off</option><option value="1">Best validation loss above 1.00</option><option value="0.99">Best validation loss above 0.99</option><option value="0.98">Best validation loss above 0.98</option><option value="0.97">Best validation loss above 0.97</option><option value="0.96">Best validation loss above 0.96</option><option value="0.95">Best validation loss above 0.95</option></select><small>A member is discarded, and left out of the ensemble, when its best validation loss is still above this limit. Around 1.00 means no better than predicting the average change, so that member has learned nothing.</small></label>
+                <label class="setting-field"><span>…CHECKED AFTER THIS MANY EPOCHS</span><select id="skip-after-epochs"><option value="5">5 epochs</option><option value="10" selected>10 epochs</option><option value="16">16 epochs</option><option value="24">24 epochs</option></select><small>The earliest epoch at which the limit is applied. A member that finishes training above the limit is discarded too.</small></label>
+              </div>
+            </section>
+          </div>
+
+          <aside class="settings-aside">
+            <div class="settings-card summary-settings">
+              <span class="section-kicker">CURRENT SETUP</span>
+              <h3 id="settings-model-summary">Joint conv ensemble</h3>
+              <p id="settings-detail-summary">Average price</p>
+              <div class="setup-divider"></div>
+              <div class="setup-row"><span>Stocks</span><strong id="setup-stocks">—</strong></div>
+              <div class="setup-row"><span>Input channels</span><strong id="setup-channels">—</strong></div>
+              <div class="setup-row"><span>Forecast window</span><strong id="setup-horizon">32 trading days</strong></div>
+              <div class="setup-row"><span>Context windows</span><strong id="setup-context">32 days</strong></div>
+              <div class="setup-row"><span>Networks</span><strong id="setup-members">5 × 1</strong></div>
+              <div class="setup-row"><span>History</span><strong id="setup-period">5 years</strong></div>
+            </div>
+            <div class="settings-card cache-card">
+              <span class="section-kicker">SAVED YAHOO DATA</span>
+              <h3>Local market cache</h3>
+              <p>Daily price history is stored on this computer and reused between runs.</p>
+              <div class="cache-stat"><strong id="cache-tickers">—</strong><span>symbols saved</span></div>
+              <div class="cache-stat"><strong id="cache-rows">—</strong><span>daily records</span></div>
+              <small id="cache-latest" class="cache-latest">Database: data/market_data.sqlite3</small>
+            </div>
+            <div class="disclaimer-card"><strong>Keep in mind</strong><p>The model only sees past prices and volumes. It cannot know news, fundamentals or sudden events. Estimates are not investment advice.</p></div>
+          </aside>
+        </div>
+        <div class="step-nav"><button class="text-button" type="button" data-previous-step="dashboard">← Back</button><button class="run-button" type="button" data-next-step="evaluation">Next: test the model <span aria-hidden="true">→</span></button></div>
+      </section>
+
+      <!-- ============================== STEP 3 -->
+      <section class="view-panel" id="view-evaluation" aria-labelledby="evaluation-title" hidden>
+        <section class="intro settings-intro">
+          <div>
+            <div class="eyebrow"><span class="eyebrow-line"></span> STEP 3 · TEST AGAINST REAL OUTCOMES</div>
+            <h1 id="evaluation-title">Hide the recent past.<br><span>See if the model could predict it.</span></h1>
+            <p class="intro-copy">The ensemble is trained without the most recent months, asked to forecast them, and graded against what really happened.</p>
+          </div>
+        </section>
+        <section class="settings-card">
+          <div class="settings-card-title"><span class="settings-icon amber-icon">1</span><div><h2>How many recent months should be hidden from training?</h2><p>The networks are trained <strong>only on data before</strong> the hidden months, so they have never seen them. More months give a more trustworthy grade.</p></div></div>
+          <div class="month-picker" role="radiogroup" aria-label="Months to hide">
+            <label class="month-chip"><input type="radio" name="test-months" value="1"><span><strong>1</strong>month</span></label>
+            <label class="month-chip"><input type="radio" name="test-months" value="2"><span><strong>2</strong>months</span></label>
+            <label class="month-chip"><input type="radio" name="test-months" value="3" checked><span><strong>3</strong>months</span></label>
+            <label class="month-chip"><input type="radio" name="test-months" value="4"><span><strong>4</strong>months</span></label>
+            <label class="month-chip"><input type="radio" name="test-months" value="5"><span><strong>5</strong>months</span></label>
+          </div>
+          <div class="timeline" id="timeline" aria-hidden="true"></div>
+          <p id="timeline-caption" class="inline-explainer"></p>
+          <div class="evaluation-run">
+            <button class="run-button" type="button" id="evaluate-models"><span class="button-label">Run the test</span><span aria-hidden="true">→</span></button>
+            <span id="evaluation-estimate" class="run-estimate"></span>
+          </div>
+          <div id="evaluation-status" class="request-status" role="status" aria-live="polite"></div>
+          <div id="evaluation-failures" class="failure-list" hidden></div>
+        </section>
+
+{{ live_panel("eval", "Training the ensemble…") }}
+
+        <section class="results-section" id="evaluation-results" hidden>
+          <div class="results-heading"><div><span class="section-kicker">THE GRADE</span><h2>How did it do on the hidden months?</h2></div><span id="evaluation-count" class="result-count"></span></div>
+          <div id="eval-partial" class="verdict mixed" role="status" hidden></div>
+          <div id="eval-verdict" class="verdict" role="status"></div>
+          <div class="summary-grid" aria-live="polite">
+            <article class="summary-card"><span>STOCKS TESTED</span><strong id="eval-tested">—</strong><small id="eval-tested-detail"></small></article>
+            <article class="summary-card"><span>BEAT “NO CHANGE”</span><strong id="eval-beat">—</strong><small>Stocks where the model’s average miss was smaller than guessing the price won’t move</small></article>
+            <article class="summary-card"><span>TYPICAL IMPROVEMENT</span><strong id="eval-skill">—</strong><small>Median reduction in average miss vs “no change” (0% = no better)</small></article>
+            <article class="summary-card"><span>RIGHT DIRECTION</span><strong id="eval-direction">—</strong><small>How often it correctly called up vs down (50% = coin flip)</small></article>
+          </div>
+
+          <div class="table-panel chart-panel" id="subset-panel" hidden>
+            <div class="table-toolbar">
+              <div><h3>What if we kept only the best members?</h3><p>Members are ranked by their own validation loss — known before the hidden months are seen, so this is a fair rule, not hindsight. Each row is the grade of an ensemble made of only the best <em>k</em> members.</p></div>
+            </div>
+            <div id="subset-verdict" class="verdict" role="status"></div>
+            <div class="table-scroll"><table class="subset-table">
+              <thead><tr><th class="subset-context">CONTEXT</th><th>MEMBERS KEPT</th><th>WHICH</th><th>BEAT “NO CHANGE”</th><th>TYPICAL IMPROVEMENT</th><th>VS ALL MEMBERS</th><th>RIGHT DIRECTION</th><th>WORST KEPT VALIDATION LOSS</th></tr></thead>
+              <tbody id="subset-body"></tbody>
+            </table></div>
+            <p class="chart-note strategy-caveat" id="subset-caveat"></p>
+          </div>
+
+          <div class="table-panel chart-panel" id="strategy-panel">
+            <div class="table-toolbar">
+              <div><h3>If you had followed the model’s best picks</h3><p>On every forecast date, buy the stocks the model rated highest and hold them for the forecast window. Compared with buying everything, and with the best that was possible in hindsight.</p></div>
+              <div class="chart-controls">
+                <label class="chart-picker"><span>BUY THE TOP</span><select id="strategy-k"></select></label>
+                <label class="chart-picker" id="strategy-context-field" hidden><span>CONTEXT WINDOW</span><select id="strategy-context"></select></label>
+              </div>
+            </div>
+            <div id="strategy-headline" class="verdict" role="status"></div>
+            <div class="chart-legend" id="strategy-legend"></div>
+            <div class="chart-grid">
+              <div><div id="chart-growth" class="chart-box"></div><p class="chart-note" id="growth-note"></p></div>
+              <div><div id="chart-strategy-bars" class="chart-box chart-box-square"></div><p class="chart-note">Average change per forecast window, over every forecast date.</p></div>
+            </div>
+            <p class="chart-note strategy-caveat" id="strategy-caveat"></p>
+          </div>
+
+          <div class="table-panel chart-panel">
+            <div class="table-toolbar">
+              <div><h3>Predicted vs. what really happened</h3><p>Every point is a forecast made on that date for the change over the next <span class="eval-horizon">32</span> trading days.</p></div>
+              <label class="chart-picker"><span>STOCK</span><select id="chart-select"></select></label>
+            </div>
+            <div class="chart-legend"><span><i style="background:#5388d7"></i>What really happened</span><span><i style="background:#dd9b35"></i>What the model predicted</span></div>
+            <div class="chart-grid">
+              <div><div id="chart-line" class="chart-box"></div></div>
+              <div><div id="chart-scatter" class="chart-box chart-box-square"></div><p class="chart-note">Dots close to the dashed line mean the forecast matched reality.</p></div>
+            </div>
+            <div id="chart-summary" class="chart-summary"></div>
+          </div>
+
+          <div class="table-panel chart-panel" id="dependence-panel">
+            <div class="table-toolbar">
+              <div><h3>Which stocks does this prediction rely on?</h3><p>For the stock chosen above. The model reads every stock at once, so each prediction can lean on other stocks’ prices. Measured by shuffling one stock’s prices across examples and seeing how far each prediction moves, then compared with how similarly the stocks’ daily returns really move.</p></div>
+            </div>
+            <div id="dep-summary" class="verdict mixed" role="status"></div>
+            <div class="dep-grid">
+              <div>
+                <h4 class="preview-heading" id="dep-target-title">What this prediction relies on</h4>
+                <div class="dep-head"><span>STOCK</span><span>SHARE OF THE PREDICTION</span><span>RETURN CORRELATION</span></div>
+                <div id="dep-target" class="dep-list"></div>
+              </div>
+              <div>
+                <h4 class="preview-heading">Stocks the whole ensemble leans on most</h4>
+                <div class="dep-head"><span>STOCK</span><span>AVERAGE SHARE IN OTHER STOCKS’ PREDICTIONS</span><span></span></div>
+                <div id="dep-global" class="dep-list"></div>
+              </div>
+            </div>
+            <p class="chart-note strategy-caveat" id="dep-caveat"></p>
+          </div>
+
+          <div class="table-panel chart-panel">
+            <div class="table-toolbar"><div><h3>Every stock, best to worst</h3><p>Green bars beat the “no change” guess, red bars did worse. Click a bar to see that stock above.</p></div></div>
+            <div id="chart-bars" class="chart-box chart-scroll"></div>
+          </div>
+
+          <div class="table-panel">
+            <div class="table-toolbar"><div><h3>Details</h3><p>Click a row to chart it. “Average miss” is the typical gap between forecast and reality, as a % of price.</p></div></div>
+            <div class="table-scroll"><table>
+              <thead><tr><th>STOCK</th><th>CONTEXT</th><th>VERDICT</th><th>MODEL’S AVG MISS</th><th>“NO CHANGE” AVG MISS</th><th>IMPROVEMENT</th><th>RIGHT DIRECTION</th><th>FORECASTS SCORED</th></tr></thead>
+              <tbody id="evaluation-body"></tbody>
+            </table></div>
+          </div>
+          <p class="table-footnote">Forecasts are only scored once their full horizon has really happened, so the newest days are not part of the test. This is a grade on past data and does not promise future accuracy.</p>
+        </section>
+        <div class="step-nav"><button class="text-button" type="button" data-previous-step="settings">← Back</button><button class="run-button" type="button" data-next-step="final">Next: train final models <span aria-hidden="true">→</span></button></div>
+      </section>
+
+      <!-- ============================== STEP 4 -->
+      <section class="view-panel" id="view-final" aria-labelledby="final-title" hidden>
+        <section class="intro settings-intro">
+          <div>
+            <div class="eyebrow"><span class="eyebrow-line"></span> STEP 4 · FINAL FIT</div>
+            <h1 id="final-title">Now train on<br><span>all available data.</span></h1>
+            <p class="intro-copy">The hidden months are now included. Each member finds its stopping epoch on a random validation split, then is retrained from scratch on everything for that many epochs.</p>
+          </div>
+        </section>
+        <section class="settings-card">
+          <div class="settings-card-title"><span class="settings-icon mint-icon">04</span><div><h2>Final training</h2><p>Same settings as the test you ran in Step 3. No accuracy is claimed for these models; the grade from Step 3 is your best estimate.</p></div></div>
+          <div class="final-config" id="final-config">Using the selected watchlist and model settings.</div>
+          <button class="run-button" type="button" id="train-final"><span class="button-label">Train final ensemble</span><span aria-hidden="true">→</span></button>
+          <div id="final-status" class="request-status" role="status" aria-live="polite"></div>
+          <div id="final-failures" class="failure-list" hidden></div>
+        </section>
+
+{{ live_panel("final", "Training the final ensemble…") }}
+
+        <section class="results-section" id="final-results" hidden>
+          <div class="results-heading"><div><span class="section-kicker">FINAL MODEL OUTPUT</span><h2>Current forecasts</h2></div><span id="final-count" class="result-count"></span></div>
+          <div id="final-partial" class="verdict mixed" role="status" hidden></div>
+          <div class="table-panel chart-panel">
+            <div class="table-toolbar">
+              <div><h3>Predicted change for every stock</h3><p>Highest to lowest. Click a bar to find the stock in the table.</p></div>
+              <label class="chart-picker" id="final-context-field" hidden><span>CONTEXT WINDOW</span><select id="final-context"></select></label>
+            </div>
+            <div id="final-bars" class="chart-box chart-scroll"></div>
+          </div>
+          <div class="table-panel"><div class="table-scroll"><table>
+            <thead><tr><th>STOCK</th><th>CONTEXT</th><th>LAST CLOSE</th><th>EST. CHANGE</th><th>EST. PRICE</th><th>MEMBER SPREAD</th><th>DATA AS OF</th></tr></thead>
+            <tbody id="final-body"></tbody>
+          </table></div></div>
+          <p class="table-footnote">Member spread is the standard deviation between the ensemble members’ forecasts — how much they disagree. It is not a confidence interval.</p>
+        </section>
+        <div class="step-nav"><button class="text-button" type="button" data-previous-step="evaluation">← Back</button><button class="secondary-button" type="button" data-next-step="dashboard">Start a new experiment <span aria-hidden="true">↺</span></button></div>
+      </section>
+
+      <!-- ============================== INFORMATION -->
+      <section class="view-panel information-view" id="view-information" aria-labelledby="information-title" hidden>
+        <section class="intro settings-intro">
+          <div>
+            <div class="eyebrow"><span class="eyebrow-line"></span> HOW THIS RESEARCH TOOL WORKS</div>
+            <h1 id="information-title">Understand the<br><span>training process.</span></h1>
+            <p class="intro-copy">How the joint ensemble is built, trained, tested and used.</p>
+          </div>
+        </section>
+        <div class="information-grid">
+          <article class="information-card accent-mint">
+            <span class="info-number">01 / ONE MODEL, ALL STOCKS</span>
+            <h2>Every stock is an input channel.</h2>
+            <p>For each day in the context window the network sees the close, volume, high and low of <strong>every</strong> stock, so with 116 stocks and 4 fields it reads 464 channels. It predicts the future change of all stocks at once, so it can learn how stocks move together.</p>
+            <div class="info-equation"><span>32 DAYS × ALL STOCKS</span><strong>→</strong><span>NETWORK</span><strong>→</strong><span>CHANGE FOR EVERY STOCK</span></div>
+          </article>
+          <article class="information-card accent-lilac">
+            <span class="info-number">02 / RANDOM ARCHITECTURES</span>
+            <h2>Every member is built differently.</h2>
+            <p>As in the notebook’s <code>build_model()</code>: SpatialDropout1D drops whole channels, then 2–4 SeparableConv1D blocks (LayerNorm + GELU) shrink the time axis, then a small dense head combines everything. Dropout rates, block counts and layer sizes are drawn at random per member, so the ensemble is diverse.</p>
+          </article>
+          <article class="information-card accent-blue">
+            <span class="info-number">03 / VALIDATION &amp; EARLY STOPPING</span>
+            <h2>Each member holds out its own random 20%.</h2>
+            <p>Every member trains on a different random 80% of the examples and watches its loss on the other 20%. When that loss stops improving for the chosen patience, training stops and the best epoch’s weights are kept. The learning rate is halved on plateaus.</p>
+            <p>Overlapping windows mean random validation can look better than reality, which is why Step 3 grades the models on months they never saw.</p>
+          </article>
+          <article class="information-card accent-amber">
+            <span class="info-number">04 / TEST, THEN TRAIN ON EVERYTHING</span>
+            <h2>Two phases.</h2>
+            <p><strong>Step 3</strong> hides the last 1–5 months, trains only on what came before, forecasts the hidden months and compares with reality, including a simulation of buying the model’s top picks. <strong>Step 4</strong> retrains on all data, including the hidden months, to make today’s forecasts.</p>
+          </article>
+          <article class="information-card accent-slate">
+            <span class="info-number">05 / DIFFERENCES FROM THE NOTEBOOK</span>
+            <h2>Kept the idea, fixed a few details.</h2>
+            <p>Targets are relative changes (e.g. +3%) instead of globally scaled prices, so they can be turned into prices and compared across stocks. In <code>create_dataset</code> the high and low channels used the latest window for every example (<code>[-time_steps:]</code>); here each example uses its own window. Mirrored copies keep a sample and its mirror on the same side of the validation split. <code>range(1, num_models)</code> trained one model fewer than intended; here the member count is exact.</p>
+          </article>
+          <article class="information-card accent-slate">
+            <span class="info-number">06 / IMPORTANT LIMITS</span>
+            <h2>This is an experiment, not a promise.</h2>
+            <p>The model learns only from past prices and volumes. It does not know news, fundamentals or macro events. A good grade on past months does not guarantee future accuracy. Outputs are research estimates, not investment advice.</p>
+          </article>
+        </div>
+      </section>
+      <footer class="page-footer"><span>MARKET LENS</span><span>For research and education only · Not investment advice</span></footer>
+    </main>
+  </div>
+</body>
+</html>
