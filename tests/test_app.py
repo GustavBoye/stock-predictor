@@ -1,11 +1,14 @@
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
 from app import DEFAULT_TICKERS, app, parse_model_options
+from trends import TrendsCache
 
 
 def make_history(seed=0, days=700):
@@ -189,6 +192,92 @@ class DashboardApiTests(unittest.TestCase):
             parse_model_options({"skip_threshold": 0.5})
         with self.assertRaises(ValueError):
             parse_model_options({"skip_after_epochs": 7})
+
+    # ---- Google Trends (optional)
+    def trends_cache_with(self, terms, weeks=170):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        cache = TrendsCache(Path(directory.name) / "t.sqlite3")
+        rng = np.random.default_rng(9)
+        index = pd.date_range("2023-06-04", periods=weeks, freq="7D")
+        for term in terms:
+            cache.replace(term, pd.Series(np.clip(50 + np.cumsum(rng.normal(0, 4, weeks)), 3, 100).round(), index=index))
+        return cache
+
+    def test_trends_are_off_by_default_and_validated_when_on(self):
+        self.assertFalse(parse_model_options({})["trends"]["enabled"])
+        on = parse_model_options({"trends_enabled": True, "trend_terms": "recession, gold price"})["trends"]
+        self.assertEqual((on["terms"], on["compare"]), (["recession", "gold price"], True))
+        with self.assertRaises(ValueError):
+            parse_model_options({"trends_enabled": True, "trend_terms": "<bad>"})
+        with self.assertRaises(ValueError):
+            parse_model_options({"trends_enabled": True, "trend_terms": []})
+        self.assertFalse(parse_model_options({"trends_enabled": False, "trend_terms": "<bad>"})["trends"]["enabled"])
+
+    def test_trends_status_endpoint_lists_saved_and_missing_terms(self):
+        cache = self.trends_cache_with(["recession"])
+        with patch("trends.trends_cache", cache), patch("trends.term_states.__defaults__", (cache, None)):
+            response = self.client.get("/api/trends/status?terms=recession,inflation")
+
+        self.assertEqual(response.status_code, 200)
+        states = {item["term"]: item["state"] for item in response.json["terms"]}
+        self.assertEqual(states, {"recession": "saved", "inflation": "missing"})
+        self.assertEqual(response.json["counts"]["missing"], 1)
+        self.assertGreater(len(response.json["suggested"]), 10)
+
+    def test_trends_fetch_runs_as_a_job_and_only_requests_missing_terms(self):
+        cache = self.trends_cache_with(["recession"])
+        seen = []
+
+        def fake_fetch(todo, emit):
+            seen.extend(todo)
+            emit({"type": "trend_saved", "term": todo[0], "weeks": 10, "position": 1, "total": len(todo)})
+            return {"saved": list(todo), "failed": [], "stopped_by_limit": False}
+
+        with patch("app.term_states", side_effect=lambda terms: __import__("trends").term_states(terms, cache)),                 patch("app.fetch_missing", side_effect=lambda todo, emit: fake_fetch(todo, emit)):
+            started = self.client.post("/api/trends/fetch", json={"terms": ["recession", "inflation"]})
+            self.assertEqual(started.status_code, 200)
+            self.assertEqual(started.json["total_networks"], 1)
+            status, events = self.wait_for(started.json["job_id"])
+            nothing = self.client.post("/api/trends/fetch", json={"terms": ["recession"]})
+
+        self.assertEqual(seen, ["inflation"])
+        self.assertEqual(status["status"], "finished")
+        self.assertEqual(status["response"]["saved"], ["inflation"])
+        self.assertEqual(nothing.status_code, 400)
+
+    def test_evaluation_with_trends_compares_against_a_no_trends_run(self):
+        histories = {ticker: make_history(seed) for seed, ticker in enumerate(["AAA", "BBB", "CCC"])}
+        cache = self.trends_cache_with(["recession", "gold price"])
+        with patch("app.fetch_history", side_effect=lambda ticker, *_: histories[ticker]), patch("app.trends_cache", cache):
+            started = self.client.post("/api/evaluate/start", json={
+                **FAST_SETTINGS, "tickers": list(histories), "test_months": 2,
+                "trends_enabled": True, "trend_terms": ["recession", "gold price"], "trends_compare": True,
+            })
+            self.assertEqual(started.status_code, 200)
+            self.assertEqual(started.json["total_networks"], 4)  # two members, each with and without trends
+            status, events = self.wait_for(started.json["job_id"])
+
+        self.assertEqual(status["status"], "finished", status.get("error"))
+        response = status["response"]
+        phases = [event["phase"] for event in events if event["type"] == "member"]
+        self.assertEqual(sorted(phases), ["baseline", "baseline", "evaluate", "evaluate"])
+        self.assertIn("comparison_start", [event["type"] for event in events])
+        self.assertEqual(len(response["baseline"]), 3)
+        self.assertEqual(response["trends"]["terms"], ["recession", "gold price"])
+        self.assertTrue(response["trends"]["compare"])
+        self.assertEqual(response["members"][0]["dependence"]["terms"], ["recession", "gold price"])
+        self.assertEqual(len(response["members"][0]["dependence"]["share"][0]), 3 + 2)
+        self.assertEqual(response["baseline"][0]["test_samples"], response["results"][0]["test_samples"])
+
+    def test_evaluation_refuses_to_start_when_trend_terms_are_not_saved(self):
+        cache = self.trends_cache_with(["recession"])
+        with patch("app.trends_cache", cache):
+            response = self.client.post("/api/evaluate/start", json={
+                **FAST_SETTINGS, "tickers": ["AAA", "BBB"], "trends_enabled": True, "trend_terms": ["recession", "inflation"],
+            })
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("inflation", response.json["error"])
 
     def test_unknown_job_is_404(self):
         self.assertEqual(self.client.get("/api/jobs/nope").status_code, 404)

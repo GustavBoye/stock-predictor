@@ -38,6 +38,8 @@ app.py (Flask) ─ validation, data status/preview, job runner (evaluate / final
 | `GET /api/data/status?tickers=…&period=…` | What is saved locally per ticker, whether it covers the period, and how long ago it was fetched (no Yahoo calls) |
 | `GET /api/data/history/<ticker>?period=…` | Saved bars and data-quality checks for the preview panel |
 | `POST /api/fetch` | Download missing tickers, or refresh with `refresh_data: true` |
+| `GET /api/trends/status?terms=…` | Which Google Trends terms are saved, how old, and whether they have usable volume (no Google requests) |
+| `POST /api/trends/fetch` | Background job that downloads missing (or, with `refresh`, all) terms from Google, one at a time, slowly |
 | `POST /api/evaluate/start` | Start a hidden-months test job (joint model) |
 | `POST /api/train/start` | Start a final-training job (joint model) |
 | `GET /api/jobs/<id>?since=n` | Job status and new progress events (`data_ready`, `member_start`, `epoch`, `member`, `ticker_done`); the result when finished |
@@ -63,6 +65,15 @@ app.py (Flask) ─ validation, data status/preview, job runner (evaluate / final
    - **Live view:** progress bar with ETA, the member currently training and its epoch, learning curves (validation and training loss, kept epoch marked) and a list of members with their random architectures.
    - **Results:** a verdict, summary cards and the **best-picks simulation** (top-K vs all stocks vs bottom-K vs hindsight, with a $10,000 growth curve). Per stock: predicted vs actual line and scatter charts. Across stocks: a best-to-worst bar chart and a details table.
 4. **Train final.** Each member finds its stopping epoch on a random split, then retrains from scratch on **all** data for that many epochs. The same live view is shown, followed by a ranked bar chart of every stock's forecast and a table.
+
+### Google Trends (optional, off by default)
+
+A switch in Step 1 adds weekly Google search interest for chosen terms (e.g. "recession", "layoffs") as extra input channels. While it is off, nothing else changes.
+
+- **Fetching.** One request per term via the unofficial `pytrends` client (the official API is an application-only alpha). Each term gets 5 years of weekly data, is fetched ~15 s apart, and is saved in the same SQLite file; a refresh replaces the whole term so its 0-100 scale stays consistent. Google rate-limits (HTTP 429): the run waits, retries, then stops and keeps what is saved, so a later fetch resumes.
+- **Alignment (no look-ahead).** Weeks run Sunday-Saturday. A week's value is used only from the first trading day after the week ends (the Monday after); the newest, partial week is never stored. Values are turned into a past-only z-score of `log1p(value)` against the previous 26 weeks, so the scale of each term drops out. The stock history is trimmed to where every term has a value (about 3 months are lost).
+- **In the model.** Each usable term (terms with almost only zeros are ignored) is one extra channel after the stock channels. The dependence panel then lists search terms (🔍) as sources next to stocks.
+- **Does it help?** Step 3 can train a second ensemble on the identical days without the search-term channels and compare the two grades. Because every run is random, the page keeps a tally of repeated comparisons with the same settings, and words results as "in this run", never as proof (one early run said +2.7 points, the next two said -0.3 and -1.3).
 
 ## 4. Modelling details
 

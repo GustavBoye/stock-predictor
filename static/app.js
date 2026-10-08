@@ -4,6 +4,7 @@ const signedPercent = new Intl.NumberFormat(undefined, { style: "percent", signD
 const settingsKey = "marketLensJointSettings";
 const tickersKey = "marketLensTickers";
 const evaluatedSnapshotKey = "marketLensEvaluatedSnapshot";
+const trendRunsKey = "marketLensTrendRuns";
 const workflowTitles = {
   dashboard: "Step 1 · Data",
   settings: "Step 2 · Define models",
@@ -57,6 +58,9 @@ function config() {
     ensemble_members: Number($("#ensemble-members").value),
     fields: selectedFields(),
     refresh_data: false,
+    trends_enabled: trendsEnabled(),
+    trend_terms: trendsEnabled() ? trendTerms() : [],
+    trends_compare: trendsEnabled() && $("#trends-compare").checked,
   };
   for (const [id, key] of Object.entries(selectControls)) {
     if (key !== "period") settings[key] = Number($(`#${id}`).value);
@@ -71,6 +75,7 @@ function config() {
 function saveSettings() {
   localStorage.setItem(settingsKey, JSON.stringify({
     ...config(), context_windows: $("#context-windows").value, test_months: testMonths(),
+    trend_terms_text: $("#trend-terms").value, trends_compare_choice: $("#trends-compare").checked,
   }));
 }
 
@@ -110,6 +115,10 @@ function restoreSettings() {
   if (months) months.checked = true;
   const previousTickers = localStorage.getItem(tickersKey);
   if (previousTickers) $("#tickers").value = previousTickers;
+  $("#trend-terms").value = typeof saved.trend_terms_text === "string" && saved.trend_terms_text.trim()
+    ? saved.trend_terms_text : window.SUGGESTED_TERMS.join("\n");
+  if (typeof saved.trends_enabled === "boolean") $("#trends-enabled").checked = saved.trends_enabled;
+  if (typeof saved.trends_compare_choice === "boolean") $("#trends-compare").checked = saved.trends_compare_choice;
 }
 
 function contextWindowProblem() {
@@ -179,7 +188,7 @@ async function fetchSummary(measure) {
   try {
     const response = await fetch("/api/model/summary", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...config(), channels: dataState.ready.length * fields, outputs: dataState.ready.length, show: shapeState.show, measure }),
+      body: JSON.stringify({ ...config(), channels: channelCount(), outputs: dataState.ready.length, show: shapeState.show, measure }),
     });
     const summary = await response.json();
     if (!response.ok) throw new Error(summary.error || "Could not describe the network.");
@@ -340,12 +349,214 @@ function formatMinutes(minutes) {
   return minutes < 1 ? "under a minute" : minutes < 90 ? `${Math.round(minutes)} min` : `${(minutes / 60).toFixed(1)} h`;
 }
 
+// ------------------------------------------------------------------ Google Trends (optional)
+
+const trendsState = { states: [], timer: null, jobId: null, fetching: false };
+const stateText = {
+  saved: ["✓ Saved", "text-good"],
+  stale: ["Saved · older than a week", "text-warn"],
+  missing: ["Not fetched yet", "text-bad"],
+  low_volume: ["Saved · too little search volume, ignored", "text-warn"],
+};
+
+function trendsEnabled() {
+  return $("#trends-enabled").checked;
+}
+
+function trendTerms() {
+  const seen = new Set();
+  const terms = [];
+  for (const raw of $("#trend-terms").value.split(/[\n,;]+/)) {
+    const term = raw.replace(/\s+/g, " ").trim();
+    if (term && !seen.has(term.toLowerCase())) {
+      seen.add(term.toLowerCase());
+      terms.push(term);
+    }
+  }
+  return terms;
+}
+
+function trendCount(name) {
+  return trendsState.states.filter((item) => item.state === name).length;
+}
+
+function usableTrendCount() {
+  return trendsEnabled() ? trendCount("saved") + trendCount("stale") : 0;
+}
+
+function trendsProblem() {
+  if (!trendsEnabled()) return null;
+  if (!trendTerms().length) return "Step 1: Google Trends is on but has no search terms. Add some, or switch it off.";
+  if (trendCount("missing")) return `Step 1: Google Trends is on, but ${trendCount("missing")} search term${trendCount("missing") === 1 ? " is" : "s are"} not fetched yet. Fetch them, or switch Google Trends off.`;
+  if (!usableTrendCount()) return "Step 1: none of the saved search terms has enough search volume to use. Try other terms or switch Google Trends off.";
+  return null;
+}
+
+function applyTrendsSwitch() {
+  const on = trendsEnabled();
+  $("#trends-body").hidden = !on;
+  $("#trends-switch-text").textContent = on ? "On" : "Off";
+  $("#trends-card").classList.toggle("on", on);
+  $("#trends-blurb").textContent = on
+    ? "On: the search terms below are downloaded from Google once, saved on this computer, and added as extra input channels in Steps 3 and 4. Switch it off at any time to go back to prices and volumes only."
+    : "Adds how much people search for words like “recession” or “layoffs” as extra inputs next to the stock prices, so the model can look for early signals. Off by default — while it is off, nothing in Steps 2–4 changes.";
+  $("#trends-compare-field").hidden = !on;
+}
+
+function scheduleTrendsStatus() {
+  clearTimeout(trendsState.timer);
+  trendsState.timer = setTimeout(refreshTrendsStatus, 400);
+}
+
+async function refreshTrendsStatus() {
+  if (!trendsEnabled()) {
+    trendsState.states = [];
+    onSettingsChanged();
+    return;
+  }
+  const terms = trendTerms();
+  $("#trends-term-count").textContent = `${terms.length} term${terms.length === 1 ? "" : "s"}`;
+  if (!terms.length) {
+    trendsState.states = [];
+    renderTrendsPanel();
+    onSettingsChanged();
+    return;
+  }
+  try {
+    const response = await fetch(`/api/trends/status?${new URLSearchParams({ terms: terms.join("\n") })}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not read the saved search terms.");
+    trendsState.states = data.terms;
+    renderTrendsPanel();
+  } catch (error) {
+    trendsState.states = [];
+    showError("trends-status", error.message);
+  }
+  onSettingsChanged();
+}
+
+function renderTrendsPanel() {
+  const states = trendsState.states;
+  const body = $("#trends-body-rows");
+  body.replaceChildren();
+  for (const item of states) {
+    const [label, className] = stateText[item.state];
+    const age = item.age_days === null ? "—" : item.age_days < 1 ? "today" : `${Math.round(item.age_days)} day${Math.round(item.age_days) === 1 ? "" : "s"} ago`;
+    const row = document.createElement("tr");
+    row.append(makeCell(item.term, "mono"), makeCell(item.weeks ? String(item.weeks) : "—", "mono muted"), makeCell(age, "mono muted"), makeCell(label, `mono ${className}`));
+    body.append(row);
+  }
+  const missing = trendCount("missing");
+  const banner = $("#trends-banner");
+  banner.replaceChildren();
+  const lead = document.createElement("strong");
+  let text;
+  if (!states.length) {
+    banner.className = "verdict mixed";
+    lead.textContent = "No search terms yet.";
+    text = " Add some above, or use the suggested list.";
+  } else if (missing) {
+    banner.className = "verdict mixed";
+    lead.textContent = `${missing} of ${states.length} terms still need to be fetched.`;
+    text = ` Fetching is slow on purpose because Google limits requests: about 15 seconds per term, so roughly ${Math.max(1, Math.round(missing * 15 / 60))} min. You can stop at any time — whatever is saved is kept and the next fetch continues from there.`;
+  } else if (!usableTrendCount()) {
+    banner.className = "verdict bad";
+    lead.textContent = "No usable terms.";
+    text = " All saved terms have too little search volume (Google reports zeros). Try other, more popular terms.";
+  } else {
+    banner.className = "verdict good";
+    lead.textContent = `✓ ${usableTrendCount()} of ${states.length} terms are ready.`;
+    const notes = [];
+    if (trendCount("low_volume")) notes.push(`${trendCount("low_volume")} will be ignored for low search volume`);
+    if (trendCount("stale")) notes.push(`${trendCount("stale")} are older than a week — refresh if you like`);
+    text = ` They are saved on this computer and will be added as input channels in Steps 3 and 4${notes.length ? `; ${notes.join("; ")}` : ""}.`;
+  }
+  banner.append(lead, document.createTextNode(text));
+  const fetchButton = $("#trends-fetch");
+  fetchButton.hidden = trendsState.fetching || !missing;
+  fetchButton.querySelector(".button-label").textContent = `Fetch ${missing} missing term${missing === 1 ? "" : "s"}`;
+  $("#trends-refresh").hidden = trendsState.fetching || !states.length;
+  $("#trends-stop").hidden = !trendsState.fetching;
+}
+
+async function fetchTrends(refresh) {
+  const terms = trendTerms();
+  if (!terms.length || trendsState.fetching) return;
+  trendsState.fetching = true;
+  renderTrendsPanel();
+  const progress = $("#trends-progress");
+  const fill = $("#trends-progress-fill");
+  const text = $("#trends-progress-text");
+  progress.hidden = false;
+  fill.style.width = "0%";
+  text.textContent = "Starting…";
+  setStatus("trends-status", "Downloading from Google Trends…");
+  try {
+    const startResponse = await fetch("/api/trends/fetch", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ terms, refresh }),
+    });
+    const started = await startResponse.json();
+    if (!startResponse.ok) throw new Error(started.error || "Could not start the download.");
+    trendsState.jobId = started.job_id;
+    const total = started.total_networks;
+    let next = 0;
+    let done = 0;
+    let final = null;
+    while (!final) {
+      const response = await fetch(`/api/jobs/${started.job_id}?since=${next}`);
+      const status = await response.json();
+      if (!response.ok) throw new Error(status.error || "Lost contact with the download.");
+      next = status.next;
+      for (const event of status.events) {
+        if (event.type === "trend_start") text.textContent = `Fetching “${event.term}” (${event.position} of ${event.total})…`;
+        if (event.type === "trend_wait") text.textContent = `Google asked us to slow down — waiting ${event.seconds} s before trying “${event.term}” again…`;
+        if (event.type === "trend_saved") {
+          done += 1;
+          fill.style.width = `${Math.round((done / total) * 100)}%`;
+          text.textContent = `Saved “${event.term}” (${event.weeks} weeks). ${done} of ${total} done.`;
+        }
+      }
+      if (status.status !== "running") final = status;
+      else await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    if (final.status === "error") throw new Error(final.error || "The download failed.");
+    if (final.status === "cancelled") {
+      setStatus("trends-status", "Stopped. The terms already downloaded are saved; fetch again to continue.");
+    } else {
+      const result = final.response;
+      if (result.stopped_by_limit) {
+        showError("trends-status", `Google is limiting requests right now. ${result.saved.length} term${result.saved.length === 1 ? " was" : "s were"} saved; try the rest again in a few minutes.`);
+      } else if (result.failed.length) {
+        showError("trends-status", `${result.saved.length} saved. ${result.failed.length} failed: ${result.failed.map((item) => `“${item.term}” (${item.error})`).join("; ")}`);
+      } else {
+        setStatus("trends-status", `Done — ${result.saved.length} term${result.saved.length === 1 ? "" : "s"} saved.`);
+      }
+    }
+  } catch (error) {
+    showError("trends-status", error instanceof Error ? error.message : "The download failed.");
+  } finally {
+    trendsState.fetching = false;
+    trendsState.jobId = null;
+    $("#trends-progress").hidden = true;
+    invalidateEvaluation();
+    await refreshTrendsStatus();
+  }
+}
+
+async function stopTrendsFetch() {
+  if (!trendsState.jobId) return;
+  $("#trends-stop").disabled = true;
+  $("#trends-progress-text").textContent = "Stopping after the current term…";
+  await fetch(`/api/jobs/${trendsState.jobId}/cancel`, { method: "POST" });
+  $("#trends-stop").disabled = false;
+}
+
 function validateInputs() {
   if (dataState.ready.length < 2) return "Step 1: at least two stocks with saved data are needed.";
   if (dataState.ready.length > 150) return "Step 1: choose no more than 150 stocks.";
   const members = Number($("#ensemble-members").value);
   if (!Number.isInteger(members) || members < 1 || members > 20) return "Step 2: choose 1 to 20 ensemble members.";
-  return contextWindowProblem() || architectureProblem();
+  return trendsProblem() || contextWindowProblem() || architectureProblem();
 }
 
 // ------------------------------------------------------------------ helpers
@@ -637,7 +848,7 @@ async function openPreview(ticker) {
 // ------------------------------------------------------------------ step 2: models
 
 function channelCount(settings = config()) {
-  return dataState.ready.length * settings.fields.length;
+  return dataState.ready.length * settings.fields.length + usableTrendCount();
 }
 
 function sampleArchitecture(settings) {
@@ -706,7 +917,7 @@ function estimateMinutes(settings) {
   const years = { "1y": 1, "2y": 2, "5y": 5, "10y": 10 }[settings.period];
   const batchFactor = { 6: 3.5, 16: 1.6, 32: 1, 64: 0.7 }[settings.batch_size] || 1;
   const perEpoch = 2.6 * (channelCount(settings) / 464) * (years / 5) * batchFactor * (settings.augment_inverted ? 1 : 0.55);
-  const networks = settings.ensemble_members * settings.context_windows.length;
+  const networks = settings.ensemble_members * settings.context_windows.length * (settings.trends_compare ? 2 : 1);
   return [networks * 20 * perEpoch / 60, networks * Math.min(60, settings.max_epochs) * perEpoch / 60];
 }
 
@@ -728,16 +939,24 @@ function onSettingsChanged() {
   $("#context-warning").hidden = !windowProblem;
   $("#arch-warning").textContent = archProblem || "";
   $("#arch-warning").hidden = !archProblem;
+  const terms = usableTrendCount();
   $("#channel-summary").textContent =
-    `${stocks} stocks × ${fields} field${fields === 1 ? "" : "s"} (${settings.fields.join(", ")}) = ${stocks * fields} input channels per day. `
+    `${stocks} stocks × ${fields} field${fields === 1 ? "" : "s"} (${settings.fields.join(", ")})${terms ? ` + ${terms} Google Trends term${terms === 1 ? "" : "s"}` : ""} = ${stocks * fields + terms} input channels per day. `
     + `The network outputs ${stocks} forecasts at once.`;
+  const trendsNote = $("#trends-step2-note");
+  trendsNote.hidden = !trendsEnabled();
+  trendsNote.textContent = trendsEnabled()
+    ? (trendsProblem() || `Google Trends is on: ${terms} search term${terms === 1 ? " is" : "s are"} added as extra input channels, scored as “how unusual is searching this week”. Change this in Step 1.`)
+    : "";
+  $("#setup-trends").textContent = trendsEnabled() ? (trendsProblem() ? "Needs data" : `On · ${terms} term${terms === 1 ? "" : "s"}`) : "Off";
   renderArchitecture(settings);
 
   const windows = settings.context_windows;
   const networks = settings.ensemble_members * windows.length;
+  const runs = settings.trends_compare ? 2 : 1;
   $("#settings-detail-summary").textContent = `${settings.target_type === "average" ? "Average price" : "Final-day close"} · ${settings.fields.join(", ")}`;
   $("#setup-stocks").textContent = String(stocks);
-  $("#setup-channels").textContent = String(stocks * fields);
+  $("#setup-channels").textContent = String(stocks * fields + terms);
   $("#setup-horizon").textContent = `${settings.horizon} trading days`;
   $("#setup-context").textContent = windowProblem ? "Fix windows" : `${windows.join(", ")} days`;
   $("#setup-members").textContent = `${settings.ensemble_members} × ${windows.length} = ${networks}`;
@@ -768,9 +987,9 @@ function onSettingsChanged() {
   const [fast, slow] = estimateMinutes(settings);
   $("#evaluation-estimate").textContent = problem
     ? problem
-    : `${networks} network${networks === 1 ? "" : "s"}, each reading all ${stocks} stocks · ${durationRange(fast, slow)}`;
+    : `${networks * runs} network${networks * runs === 1 ? "" : "s"}${runs === 2 ? ` (${networks} with Google Trends + ${networks} without, for the comparison)` : ""}, each reading all ${stocks} stocks · ${durationRange(fast, slow)}`;
   $("#final-config").textContent =
-    `${stocks} stocks · ${windows.join(", ")}-day context · ${settings.ensemble_members} members · ${settings.horizon}-day forecast · ${durationRange(fast * 1.6, slow * 1.6)} (each member also retrains on all data)`;
+    `${stocks} stocks${terms ? ` + ${terms} Google Trends terms` : ""} · ${windows.join(", ")}-day context · ${settings.ensemble_members} members · ${settings.horizon}-day forecast · ${durationRange(fast * 1.6 / (settings.trends_compare ? 2 : 1), slow * 1.6 / (settings.trends_compare ? 2 : 1))} (each member also retrains on all data)`;
   saveSettings();
   scheduleSummary();
 }
@@ -792,19 +1011,27 @@ function liveEl(prefix, name) {
   return $(`#${prefix}-${name}`);
 }
 
+function liveKey(phase, windowSize, number) {
+  return `${phase}|${windowSize}|${number}`;
+}
+
+const armLabels = { evaluate: "with Google Trends", baseline: "without Google Trends (comparison)", final: "" };
+
 function handleLiveEvent(live, event) {
-  const member = live.members.get(`${event.context_window}|${event.member}`);
+  const member = live.members.get(liveKey(event.phase, event.context_window, event.member));
   if (event.type === "data_ready") {
     live.text = `Data ready: ${event.stocks} stocks. Building training windows…`;
-  } else if (event.type === "dependence_start") {
-    live.text = "All members trained. Measuring which stocks each prediction relies on…";
+  } else if (event.type === "comparison_start") {
+    live.text = "The main ensemble is done. Now training the comparison ensemble without Google Trends on the same days…";
   } else if (event.type === "member_start") {
+    if (!member) return;
     Object.assign(member, {
       architecture: event.architecture, training_samples: event.training_samples, validation_samples: event.validation_samples,
       val_loss: [], train_loss: [], best_epoch: 0, active: true, state: "active", step: "validate", refit_epoch: 0,
     });
     live.current = member;
     live.contextWindow = event.context_window;
+    live.phase = event.phase;
   } else if (event.type === "epoch") {
     if (!member) return;
     if (event.step === "refit") {
@@ -945,12 +1172,18 @@ function renderLive(live, elapsed) {
   }
   renderMeter(live, current || (live.current && live.current.state === "done" ? live.current : null));
   const activeWindow = live.contextWindow;
-  const members = [...live.members.values()].filter((member) => member.context_window === activeWindow);
+  const members = [...live.members.values()].filter((member) => member.context_window === activeWindow && member.phase === live.phase);
+  const arm = liveEl(live.prefix, "arm");
+  arm.hidden = live.phases.length < 2;
+  if (!arm.hidden) {
+    const runNumber = live.phases.indexOf(live.phase) + 1;
+    arm.textContent = `Run ${runNumber} of ${live.phases.length}: ${live.phase === "baseline" ? "comparison ensemble WITHOUT Google Trends" : "main ensemble WITH Google Trends"}`;
+  }
   if (members.length && activeWindow) {
     const finished = members.filter((member) => member.state === "done").length;
     const dropped = members.filter((member) => member.state === "skipped").length;
     liveEl(live.prefix, "loss-title").textContent =
-      `Validation loss per epoch · ${activeWindow}-day context · ${finished} of ${live.perWindow} members finished${dropped ? ` (${dropped} skipped)` : ""}`;
+      `Validation loss per epoch · ${activeWindow}-day context${live.phases.length > 1 ? ` · ${armLabels[live.phase]}` : ""} · ${finished} of ${live.perWindow} members finished${dropped ? ` (${dropped} skipped)` : ""}`;
     drawLossCurves(liveEl(live.prefix, "loss"), members.filter((member) => member.state !== "skipped"));
   }
   const list = liveEl(live.prefix, "members");
@@ -962,6 +1195,7 @@ function renderLive(live, elapsed) {
     node.textContent = text;
     node.dataset.action = action;
     node.dataset.window = member.context_window;
+    node.dataset.phase = member.phase;
     node.dataset.member = member.member;
     node.disabled = Boolean(member.requested);
     parent.append(node);
@@ -971,7 +1205,7 @@ function renderLive(live, elapsed) {
     row.className = `member-row ${member.state}`;
     const title = document.createElement("strong");
     const icon = { pending: "⏸", active: "⏳", done: "✓", skipped: "⏭" }[member.state];
-    title.textContent = `${icon} Member ${member.member}${live.windows > 1 ? ` · ${member.context_window}d` : ""}`;
+    title.textContent = `${icon} Member ${member.member}${live.windows > 1 ? ` · ${member.context_window}d` : ""}${live.phases.length > 1 ? ` · ${member.phase === "baseline" ? "no trends" : "with trends"}` : ""}`;
     const state = document.createElement("span");
     if (member.state === "pending") {
       state.textContent = member.requested ? "will be skipped when its turn comes" : "waiting for its turn";
@@ -998,20 +1232,23 @@ function renderLive(live, elapsed) {
   }
 }
 
-async function runJob({ prefix, endpoint, body, statusId, button, refits, onFinished, onPartial }) {
+async function runJob({ prefix, endpoint, body, statusId, button, refits, onFinished, onPartial, phases }) {
   const settings = config();
   const live = {
     prefix, jobId: null, total: 0, done: 0, maxEpochs: settings.max_epochs, refits,
     perWindow: settings.ensemble_members, windows: settings.context_windows.length, patience: settings.patience,
     skipThreshold: settings.skip_threshold, skipAfter: settings.skip_after_epochs,
     members: new Map(), stops: [], current: null, contextWindow: null, text: "Loading data…",
+    phases, phase: phases[0],
   };
-  for (const windowSize of settings.context_windows) {
-    for (let number = 1; number <= settings.ensemble_members; number += 1) {
-      live.members.set(`${windowSize}|${number}`, {
-        member: number, context_window: windowSize, architecture: "", val_loss: [], train_loss: [],
-        best_epoch: 0, active: false, state: "pending", step: "validate", refit_epoch: 0,
-      });
+  for (const phase of phases) {
+    for (const windowSize of settings.context_windows) {
+      for (let number = 1; number <= settings.ensemble_members; number += 1) {
+        live.members.set(liveKey(phase, windowSize, number), {
+          member: number, context_window: windowSize, phase, architecture: "", val_loss: [], train_loss: [],
+          best_epoch: 0, active: false, state: "pending", step: "validate", refit_epoch: 0,
+        });
+      }
     }
   }
   const label = button.querySelector(".button-label");
@@ -1097,13 +1334,13 @@ async function runJob({ prefix, endpoint, body, statusId, button, refits, onFini
 async function skipMember(prefix, button) {
   const live = liveJobs[prefix];
   if (!live || !live.jobId) return;
-  const member = live.members.get(`${button.dataset.window}|${button.dataset.member}`);
+  const member = live.members.get(liveKey(button.dataset.phase, button.dataset.window, button.dataset.member));
   if (!member) return;
   member.requested = button.dataset.action;
   renderLive(live, live.elapsed || 0);
   await fetch(`/api/jobs/${live.jobId}/skip`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ context_window: member.context_window, member: member.member, action: button.dataset.action }),
+    body: JSON.stringify({ context_window: member.context_window, member: member.member, phase: member.phase, action: button.dataset.action }),
   });
 }
 
@@ -1138,6 +1375,7 @@ function evaluateModels() {
     statusId: "evaluation-status",
     button: $("#evaluate-models"),
     refits: false,
+    phases: trendsEnabled() && $("#trends-compare").checked ? ["evaluate", "baseline"] : ["evaluate"],
     onPartial: (partial) => renderEvaluation(partial.response, partial),
     onFinished: (data) => {
       renderErrors("evaluation-failures", data.failures);
@@ -1170,11 +1408,12 @@ function pearson(a, b) {
   return varianceA > 0 && varianceB > 0 ? covariance / Math.sqrt(varianceA * varianceB) : 0;
 }
 
-function dependenceRow(parent, { ticker, value, scale, note, correlation, isSelf }) {
+function dependenceRow(parent, { ticker, value, scale, note, correlation, isSelf, isTerm, tooltip }) {
   const row = document.createElement("div");
-  row.className = `dep-row${isSelf ? " self" : ""}`;
+  row.className = `dep-row${isSelf ? " self" : ""}${isTerm ? " term" : ""}`;
+  if (tooltip) row.title = tooltip;
   const name = document.createElement("strong");
-  name.textContent = ticker;
+  name.textContent = isTerm ? `🔍 ${ticker}` : ticker;
   const barCell = document.createElement("div");
   barCell.className = "dep-bar-cell";
   const bar = document.createElement("div");
@@ -1211,55 +1450,69 @@ function renderDependence(entry) {
   const index = dependence.tickers.indexOf(entry.ticker);
   if (index < 0) return;
   const count = dependence.tickers.length;
-  const even = 1 / count;
+  const terms = dependence.terms || [];
+  const sourceCount = count + terms.length;
+  const even = 1 / sourceCount;
   const shares = dependence.share[index];
   const correlations = dependence.correlation[index];
+  const termCorrelations = terms.length ? dependence.trend_correlation[index] : [];
+  const name = (source) => (source < count ? dependence.tickers[source] : terms[source - count]);
   const order = shares.map((_, source) => source).sort((a, b) => shares[b] - shares[a]);
   const own = shares[index];
   const others = order.filter((source) => source !== index);
   const topFive = others.slice(0, 5).reduce((sum, source) => sum + shares[source], 0);
-  const sources = others.filter((source) => source !== index);
-  const agreement = pearson(sources.map((source) => shares[source]), sources.map((source) => Math.abs(correlations[source])));
+  const stockSources = others.filter((source) => source < count);
+  const agreement = pearson(stockSources.map((source) => shares[source]), stockSources.map((source) => Math.abs(correlations[source])));
   const strongest = shares[others[0]] / even;
+  const termShare = terms.reduce((sum, _, term) => sum + shares[count + term], 0);
 
   summary.className = `verdict ${strongest >= 2.5 ? "good" : "mixed"}`;
   summary.replaceChildren();
   const lead = document.createElement("strong");
-  lead.textContent = strongest >= 2.5 ? `${entry.ticker} leans on specific stocks.` : `No stock stands out for ${entry.ticker}.`;
-  summary.append(lead, document.createTextNode(
-    ` ${percent.format(own)} of its prediction comes from its own prices (an even split across ${count} stocks would give ${percent.format(even)} each). `
-    + `Its five most relied-on other stocks account for ${percent.format(topFive)}; the biggest, ${dependence.tickers[others[0]]}, gets ${strongest.toFixed(1)}× an even share. `
-    + `Across all other stocks, the model’s reliance and how closely they move with ${entry.ticker} `
-    + `${Math.abs(agreement) < 0.15 ? "are essentially unrelated" : agreement > 0 ? "go together" : "point opposite ways"} (r = ${agreement.toFixed(2)}).`,
-  ));
+  lead.textContent = strongest >= 2.5 ? `${entry.ticker} leans on specific inputs.` : `No input stands out for ${entry.ticker}.`;
+  let text = ` ${percent.format(own)} of its prediction comes from its own prices (an even split across ${sourceCount} inputs would give ${percent.format(even)} each). `
+    + `Its five most relied-on other inputs account for ${percent.format(topFive)}; the biggest, ${name(others[0])}${others[0] >= count ? " (a search term)" : ""}, gets ${strongest.toFixed(1)}× an even share. `
+    + `Across the other stocks, the model’s reliance and how closely they move with ${entry.ticker} `
+    + `${Math.abs(agreement) < 0.15 ? "are essentially unrelated" : agreement > 0 ? "go together" : "point opposite ways"} (r = ${agreement.toFixed(2)}).`;
+  if (terms.length) {
+    text += ` The ${terms.length} Google Trends terms together account for ${percent.format(termShare)} (an even split would be ${percent.format(terms.length * even)}).`;
+  }
+  summary.append(lead, document.createTextNode(text));
 
   const top = order.slice(0, 12);
   const scale = Math.max(...top.map((source) => shares[source]), even);
   for (const source of top) {
+    const isTerm = source >= count;
     dependenceRow(target, {
-      ticker: dependence.tickers[source], value: shares[source], scale,
+      ticker: name(source), value: shares[source], scale, isTerm,
       note: `${percent.format(shares[source])} · ${(shares[source] / even).toFixed(1)}× even${source === index ? " · itself" : ""}`,
-      correlation: source === index ? undefined : correlations[source], isSelf: source === index,
+      correlation: source === index ? undefined : isTerm ? termCorrelations[source - count] : correlations[source],
+      isSelf: source === index,
+      tooltip: isTerm ? `Search term. The number on the right is the correlation between how unusual its searching was and ${entry.ticker}’s next-5-day return.` : undefined,
     });
   }
 
-  const average = dependence.tickers.map((_, source) => {
+  const average = shares.map((_, source) => {
     let total = 0;
-    for (let targetIndex = 0; targetIndex < count; targetIndex += 1) if (targetIndex !== source) total += dependence.share[targetIndex][source];
-    return total / Math.max(count - 1, 1);
+    let used = 0;
+    for (let targetIndex = 0; targetIndex < count; targetIndex += 1) {
+      if (targetIndex !== source) { total += dependence.share[targetIndex][source]; used += 1; }
+    }
+    return total / Math.max(used, 1);
   });
   const leaders = average.map((_, source) => source).sort((a, b) => average[b] - average[a]).slice(0, 10);
   const leaderScale = Math.max(...leaders.map((source) => average[source]), even);
   for (const source of leaders) {
     dependenceRow(global, {
-      ticker: dependence.tickers[source], value: average[source], scale: leaderScale,
+      ticker: name(source), value: average[source], scale: leaderScale, isTerm: source >= count,
       note: `${percent.format(average[source])} · ${(average[source] / even).toFixed(1)}× even`,
     });
   }
   $("#dep-caveat").textContent =
-    `Based on ${dependence.samples} sample windows from the hidden months. “Share” is the part of a stock’s total prediction movement caused by shuffling that one stock’s prices; an even split would be ${percent.format(even)} each, so values near 1× mean nothing in particular. `
-    + "It shows what the trained model uses, not that one company drives another, and stocks that move alike can substitute for each other, so the model may lean on either. "
-    + "Strong channel dropout in training also spreads reliance out on purpose. Return correlation is the plain daily-return correlation over the whole saved period.";
+    `Based on ${dependence.samples} sample windows from the hidden months. “Share” is the part of a stock’s total prediction movement caused by shuffling that one input; an even split would be ${percent.format(even)} each, so values near 1× mean nothing in particular. `
+    + "It shows what the trained model uses, not that one company or search term drives a stock, and inputs that move alike can substitute for each other. "
+    + "Strong channel dropout in training also spreads reliance out on purpose. For stocks, the right-hand number is the plain daily-return correlation; for 🔍 search terms it is the correlation between how unusual the searching was and the stock’s next-5-day return. "
+    + (terms.length ? "With many terms and only ~260 weekly points each, some will look important by chance — compare the with/without grades before trusting one." : "");
 }
 
 function selectEvaluation(key) {
@@ -1287,11 +1540,96 @@ function partialNote(prefix, partial, what) {
   if (!partial) return;
   note.replaceChildren();
   const lead = document.createElement("strong");
-  lead.textContent = "Preliminary.";
+  const allDone = partial.members_done >= partial.members;
+  lead.textContent = allDone ? "Main run finished." : "Preliminary.";
+  const comparing = prefix === "eval" && trendsEnabled() && $("#trends-compare").checked;
   note.append(lead, document.createTextNode(
-    ` ${what} from the ${partial.members_done} of ${partial.members} members that have finished so far`
-    + `${partial.members_done === 1 ? "" : " (their average)"}. It updates each time another member finishes — you don't have to wait for all of them.`,
+    allDone
+      ? ` ${what} from all ${partial.members} members${comparing ? ". The comparison ensemble without Google Trends is still training; it only adds the “Do Google Trends help?” panel and the final numbers" : ". Final touches are being added"}.`
+      : ` ${what} from the ${partial.members_done} of ${partial.members} members that have finished so far${partial.members_done === 1 ? "" : " (their average)"}. `
+        + "It updates each time another member finishes — you don't have to wait for all of them.",
   ));
+}
+
+function renderTrendsResult(data) {
+  const panel = $("#trends-result-panel");
+  const baseline = data.baseline || [];
+  panel.hidden = !(data.trends && data.trends.compare && baseline.length);
+  if (panel.hidden) return;
+  const plain = new Map(baseline.map((item) => [`${item.ticker}|${item.context_window}`, item]));
+  const skill = (item) => (item.baseline_mae > 0 ? 1 - item.test_mae / item.baseline_mae : 0);
+  const pairs = data.results.filter((item) => plain.has(`${item.ticker}|${item.context_window}`)).map((item) => {
+    const other = plain.get(`${item.ticker}|${item.context_window}`);
+    return { withTrends: item, without: other, withSkill: skill(item), withoutSkill: skill(other) };
+  });
+  if (!pairs.length) {
+    panel.hidden = true;
+    return;
+  }
+  const summarize = (items, pick) => ({
+    beat: items.filter((item) => pick(item).skill > 0).length,
+    median: median(items.map((item) => pick(item).skill)),
+    direction: items.reduce((sum, item) => sum + pick(item).direction, 0) / items.length,
+    miss: items.reduce((sum, item) => sum + pick(item).miss, 0) / items.length,
+  });
+  const withStats = summarize(pairs, (pair) => ({ skill: pair.withSkill, direction: pair.withTrends.direction_accuracy, miss: pair.withTrends.test_mae }));
+  const withoutStats = summarize(pairs, (pair) => ({ skill: pair.withoutSkill, direction: pair.without.direction_accuracy, miss: pair.without.test_mae }));
+  const wins = pairs.filter((pair) => pair.withSkill > pair.withoutSkill).length;
+  const count = pairs.length;
+  const difference = withStats.median - withoutStats.median;
+  const points = difference * 100;
+
+  const body = $("#trends-result-body");
+  body.replaceChildren();
+  for (const [label, stats, className] of [["With Google Trends", withStats, "subset-best"], ["Without (comparison)", withoutStats, "subset-all"]]) {
+    const row = document.createElement("tr");
+    row.className = className;
+    row.append(
+      makeCell(label, "mono"), makeCell(`${stats.beat} of ${count}`, "mono"),
+      makeCell(signedPercent.format(stats.median), `mono ${stats.median > 0 ? "text-good" : "text-bad"}`),
+      makeCell(percent.format(stats.direction), "mono"), makeCell(percent.format(stats.miss), "mono muted"),
+    );
+    body.append(row);
+  }
+
+  // One comparison of two randomly trained ensembles is never proof, so even a clear gap is worded as "in this run".
+  let level, headline;
+  if (Math.abs(points) < 0.5) { level = "mixed"; headline = "No clear difference."; }
+  else if (points > 0) { level = "mixed"; headline = "Better with Google Trends in this run — not proof yet."; }
+  else { level = "bad"; headline = "Worse with Google Trends in this run."; }
+  const verdict = $("#trends-verdict");
+  verdict.className = `verdict ${level}`;
+  verdict.replaceChildren();
+  const lead = document.createElement("strong");
+  lead.textContent = headline;
+  verdict.append(lead, document.createTextNode(
+    ` Typical improvement over “no change”: ${signedPercent.format(withStats.median)} with versus ${signedPercent.format(withoutStats.median)} without `
+    + `(${points >= 0 ? "+" : ""}${points.toFixed(2)} points). The Trends run was better for ${wins} of ${count} stocks — but that is not ${count} separate tests, because one network predicts all of them together.`,
+  ));
+
+  // Keep a tally of repeated comparisons with the same settings: a real effect should keep showing up.
+  const runKey = JSON.stringify({ terms: data.trends.terms, months: data.test_months, horizon: data.horizon, members: data.ensemble_members });
+  let history = {};
+  try { history = JSON.parse(localStorage.getItem(trendRunsKey) || "{}"); } catch { history = {}; }
+  if (!data.recorded) {
+    data.recorded = true;
+    history[runKey] = [...(history[runKey] || []), points].slice(-10);
+    try { localStorage.setItem(trendRunsKey, JSON.stringify(history)); } catch { /* storage unavailable: skip the tally */ }
+  }
+  const runs = history[runKey] || [points];
+  const ahead = runs.filter((value) => value > 0.5).length;
+  const behind = runs.filter((value) => value < -0.5).length;
+  const average = runs.reduce((sum, value) => sum + value, 0) / runs.length;
+  $("#trends-repeats").textContent = runs.length < 2
+    ? "This is the first comparison with these exact settings. Run it again (the networks start from new random weights each time) — a real effect should show up again."
+    : `Comparisons with these exact settings so far: ${runs.length}. Google Trends was clearly ahead in ${ahead}, clearly behind in ${behind}, and about even in ${runs.length - ahead - behind}; `
+      + `the average difference is ${average >= 0 ? "+" : ""}${average.toFixed(2)} points (individual runs: ${runs.map((value) => `${value >= 0 ? "+" : ""}${value.toFixed(1)}`).join(", ")}).`;
+  const used = data.trends.terms || [];
+  const dropped = Object.keys(data.trends.dropped || {});
+  $("#trends-result-caveat").textContent =
+    `Both runs used the identical ${data.trends.start}-onward days and the same hidden months; only the ${used.length} search-term input${used.length === 1 ? "" : "s"} differ (${used.slice(0, 8).join(", ")}${used.length > 8 ? "…" : ""}`
+    + `${dropped.length ? `; left out: ${dropped.join(", ")}` : ""}). Two ensembles trained with identical settings can differ by a point or more by luck alone (compare the rows of the best-members table), so only trust a gain that keeps showing up. `
+    + "The “which stocks does this prediction rely on” panel below shows which search terms the model leans on most.";
 }
 
 function renderSubsets(data) {
@@ -1422,6 +1760,7 @@ function renderEvaluation(data, partial = null) {
     ? `preliminary · ${partial.members_done} of ${partial.members} members`
     : `${data.test_months} hidden month${data.test_months === 1 ? "" : "s"} · ${data.ensemble_members} networks per window`;
   renderSubsets(data);
+  renderTrendsResult(data);
   populateStrategyControls();
   renderStrategy();
   selectEvaluation(entries.some((entry) => entry.key === previousKey) ? previousKey : entries[0].key);
@@ -1611,6 +1950,7 @@ function trainFinal() {
     statusId: "final-status",
     button: $("#train-final"),
     refits: true,
+    phases: ["final"],
     onPartial: (partial) => renderFinal(partial.response, partial),
     onFinished: (data) => {
       renderErrors("final-failures", data.failures);
@@ -1710,8 +2050,10 @@ function changeViewForStep(name) {
 // ------------------------------------------------------------------ wiring
 
 restoreSettings();
+applyTrendsSwitch();
 switchView("dashboard");
 refreshDataStatus();
+refreshTrendsStatus();
 
 document.querySelectorAll(".workflow-step").forEach((button) =>
   button.addEventListener("click", () => changeViewForStep(button.dataset.stepView)));
@@ -1737,6 +2079,32 @@ $("#period").addEventListener("change", () => {
   refreshDataStatus();
 });
 $("#draw-samples").addEventListener("click", drawSamples);
+$("#trends-enabled").addEventListener("change", () => {
+  applyTrendsSwitch();
+  invalidateEvaluation();
+  refreshTrendsStatus();
+});
+$("#trend-terms").addEventListener("input", () => {
+  invalidateEvaluation();
+  scheduleTrendsStatus();
+});
+$("#trends-suggested").addEventListener("click", () => {
+  $("#trend-terms").value = window.SUGGESTED_TERMS.join("\n");
+  invalidateEvaluation();
+  refreshTrendsStatus();
+});
+$("#trends-clear").addEventListener("click", () => {
+  $("#trend-terms").value = "";
+  invalidateEvaluation();
+  refreshTrendsStatus();
+});
+$("#trends-fetch").addEventListener("click", () => fetchTrends(false));
+$("#trends-refresh").addEventListener("click", () => fetchTrends(true));
+$("#trends-stop").addEventListener("click", stopTrendsFetch);
+$("#trends-compare").addEventListener("change", () => {
+  invalidateEvaluation();
+  onSettingsChanged();
+});
 $("#measure-speed").addEventListener("click", () => fetchSummary(true));
 document.querySelectorAll(".seg").forEach((button) => button.addEventListener("click", () => {
   shapeState.show = button.dataset.show;

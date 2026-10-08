@@ -6,6 +6,7 @@
           </div>
           <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Training progress"><div class="progress-fill" id="{{ p }}-progress-fill"></div></div>
           <p id="{{ p }}-progress-text" class="progress-text">Starting…</p>
+          <p id="{{ p }}-arm" class="arm-note" hidden></p>
           <div class="summary-grid" aria-live="polite">
             <article class="summary-card"><span>NETWORKS TRAINED</span><strong id="{{ p }}-networks">0</strong><small>One network per ensemble member · all stocks at once</small></article>
             <article class="summary-card"><span>TIME</span><strong id="{{ p }}-time">0s</strong><small id="{{ p }}-eta">Estimating…</small></article>
@@ -40,6 +41,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script>window.SUGGESTED_TERMS = {{ trend_terms|tojson }};</script>
   <script src="{{ url_for('static', filename='charts.js') }}" defer></script>
   <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </head>
@@ -112,6 +114,56 @@
           <div id="data-banner" class="verdict" role="status" hidden></div>
           <div id="request-status" class="request-status" role="status" aria-live="polite"></div>
           <div id="fetch-failures" class="failure-list" hidden></div>
+        </section>
+
+        <section class="control-panel trends-card" id="trends-card" aria-labelledby="trends-title">
+          <div class="panel-heading">
+            <div>
+              <span class="section-kicker">OPTIONAL · EXTRA INPUT</span>
+              <h2 id="trends-title">Google Trends</h2>
+            </div>
+            <label class="switch" for="trends-enabled">
+              <input type="checkbox" id="trends-enabled" role="switch" aria-describedby="trends-blurb">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+              <span class="switch-text" id="trends-switch-text">Off</span>
+            </label>
+          </div>
+          <p class="trends-blurb" id="trends-blurb"></p>
+          <div id="trends-body" hidden>
+            <ol class="flow-steps" aria-label="What happens to Google Trends data">
+              <li><strong>Fetch</strong><span>Each search term’s weekly interest for the last 5 years is downloaded from Google, one term at a time, and saved on this computer. Google limits requests, so this is slow on purpose.</span></li>
+              <li><strong>Wait for the week to end</strong><span>A week’s number is only used from the Monday after that week ends, so the model never sees the future.</span></li>
+              <li><strong>Make it “how unusual”</strong><span>Each week is compared with the previous 26 weeks, so every term is on the same footing no matter how popular it is.</span></li>
+              <li><strong>Add as inputs</strong><span>Each term becomes one extra input channel next to the stock prices (Steps 2–4).</span></li>
+              <li><strong>Check that it helps</strong><span>Step 3 trains with and without the terms on the same days and shows both grades side by side.</span></li>
+            </ol>
+            <label class="ticker-field" for="trend-terms">
+              <span>SEARCH TERMS</span>
+              <textarea id="trend-terms" rows="5" autocomplete="off" spellcheck="false"></textarea>
+              <small>One per line (or separated by commas), at most 40. Try your own, like a company name — tickers such as “V” or “EL” are ordinary words and give noisy results.</small>
+            </label>
+            <div class="preset-row">
+              <button class="secondary-button" type="button" id="trends-suggested">Use the suggested list</button>
+              <button class="secondary-button" type="button" id="trends-clear">Clear</button>
+              <span class="preset-hint" id="trends-term-count"></span>
+            </div>
+            <div id="trends-banner" class="verdict" role="status"></div>
+            <div class="control-actions">
+              <button class="run-button" type="button" id="trends-fetch"><span class="button-icon" aria-hidden="true">↓</span><span class="button-label">Fetch missing terms</span></button>
+              <button class="secondary-button" type="button" id="trends-refresh">Refresh all from Google</button>
+              <button class="secondary-button" type="button" id="trends-stop" hidden>Stop</button>
+            </div>
+            <div id="trends-progress" class="trends-progress" hidden>
+              <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Google Trends download progress"><div class="progress-fill" id="trends-progress-fill"></div></div>
+              <p id="trends-progress-text" class="progress-text"></p>
+            </div>
+            <div id="trends-status" class="request-status" role="status" aria-live="polite"></div>
+            <div class="table-scroll trends-table"><table>
+              <thead><tr><th>SEARCH TERM</th><th>WEEKS SAVED</th><th>LAST FETCHED</th><th>STATUS</th></tr></thead>
+              <tbody id="trends-body-rows"></tbody>
+            </table></div>
+            <p class="chart-note strategy-caveat">Google Trends only gives 5 years of weekly data, so with this on, training uses at most the last ~5 years (minus about 3 months needed to compute the first “how unusual” values). It is an unofficial download that Google can slow down or change, and values are sampled, so a term is fetched once and then kept unchanged.</p>
+          </div>
         </section>
 
         <section class="results-section" aria-labelledby="data-results-title">
@@ -190,6 +242,7 @@
                 <label class="refresh-option align-end"><input type="checkbox" id="augment-inverted" checked><span class="custom-check"></span><span>Add mirrored copies<small>The notebook’s “inverted” trick: every example is also added upside-down (prices flipped, target negated), doubling the training data.</small></span></label>
               </div>
               <p id="channel-summary" class="inline-explainer"></p>
+              <p id="trends-step2-note" class="trends-note" hidden></p>
             </section>
 
             <section class="settings-card">
@@ -262,6 +315,7 @@
               <div class="setup-divider"></div>
               <div class="setup-row"><span>Stocks</span><strong id="setup-stocks">—</strong></div>
               <div class="setup-row"><span>Input channels</span><strong id="setup-channels">—</strong></div>
+              <div class="setup-row"><span>Google Trends</span><strong id="setup-trends">Off</strong></div>
               <div class="setup-row"><span>Forecast window</span><strong id="setup-horizon">32 trading days</strong></div>
               <div class="setup-row"><span>Context windows</span><strong id="setup-context">32 days</strong></div>
               <div class="setup-row"><span>Networks</span><strong id="setup-members">5 × 1</strong></div>
@@ -301,6 +355,7 @@
           </div>
           <div class="timeline" id="timeline" aria-hidden="true"></div>
           <p id="timeline-caption" class="inline-explainer"></p>
+          <label class="refresh-option trends-compare" id="trends-compare-field" hidden><input type="checkbox" id="trends-compare" checked><span class="custom-check"></span><span>Compare with a run without Google Trends<small>Trains a second ensemble on the same days but without the search-term inputs, so you can see whether Google Trends really helps. Takes about twice as long.</small></span></label>
           <div class="evaluation-run">
             <button class="run-button" type="button" id="evaluate-models"><span class="button-label">Run the test</span><span aria-hidden="true">→</span></button>
             <span id="evaluation-estimate" class="run-estimate"></span>
@@ -320,6 +375,19 @@
             <article class="summary-card"><span>BEAT “NO CHANGE”</span><strong id="eval-beat">—</strong><small>Stocks where the model’s average miss was smaller than guessing the price won’t move</small></article>
             <article class="summary-card"><span>TYPICAL IMPROVEMENT</span><strong id="eval-skill">—</strong><small>Median reduction in average miss vs “no change” (0% = no better)</small></article>
             <article class="summary-card"><span>RIGHT DIRECTION</span><strong id="eval-direction">—</strong><small>How often it correctly called up vs down (50% = coin flip)</small></article>
+          </div>
+
+          <div class="table-panel chart-panel" id="trends-result-panel" hidden>
+            <div class="table-toolbar">
+              <div><h3>Do Google Trends help?</h3><p>The same ensemble recipe trained twice on identical days and graded on the same hidden months — once with the search-term inputs, once without.</p></div>
+            </div>
+            <div id="trends-verdict" class="verdict" role="status"></div>
+            <p id="trends-repeats" class="meter-note trends-repeats"></p>
+            <div class="table-scroll"><table class="subset-table">
+              <thead><tr><th>RUN</th><th>BEAT “NO CHANGE”</th><th>TYPICAL IMPROVEMENT</th><th>RIGHT DIRECTION</th><th>AVERAGE MISS</th></tr></thead>
+              <tbody id="trends-result-body"></tbody>
+            </table></div>
+            <p class="chart-note strategy-caveat" id="trends-result-caveat"></p>
           </div>
 
           <div class="table-panel chart-panel" id="subset-panel" hidden>
@@ -476,8 +544,14 @@
             <h2>Kept the idea, fixed a few details.</h2>
             <p>Targets are relative changes (e.g. +3%) instead of globally scaled prices, so they can be turned into prices and compared across stocks. In <code>create_dataset</code> the high and low channels used the latest window for every example (<code>[-time_steps:]</code>); here each example uses its own window. Mirrored copies keep a sample and its mirror on the same side of the validation split. <code>range(1, num_models)</code> trained one model fewer than intended; here the member count is exact.</p>
           </article>
+          <article class="information-card accent-amber">
+            <span class="info-number">06 / GOOGLE TRENDS (OPTIONAL)</span>
+            <h2>Search interest as extra inputs — off by default.</h2>
+            <p>When switched on in Step 1, how much people search for words like “recession” or “layoffs” is added to the model as extra input channels. Each term is downloaded weekly (5 years), saved, and used only from the Monday after its week ends, as a “how unusual is this week” score against the previous 26 weeks.</p>
+            <p>Whether it helps is an open question, so Step 3 can train a second ensemble without the terms on identical days and compare. The “which stocks does this prediction rely on” panel then also shows which search terms the model leans on. With only ~260 weekly points per term and many candidate terms, some will look useful by chance — trust a term only if the comparison improves and the result is stable across runs.</p>
+          </article>
           <article class="information-card accent-slate">
-            <span class="info-number">06 / IMPORTANT LIMITS</span>
+            <span class="info-number">07 / IMPORTANT LIMITS</span>
             <h2>This is an experiment, not a promise.</h2>
             <p>The model learns only from past prices and volumes. It does not know news, fundamentals or macro events. A good grade on past months does not guarantee future accuracy. Outputs are research estimates, not investment advice.</p>
           </article>

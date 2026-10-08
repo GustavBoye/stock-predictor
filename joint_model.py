@@ -19,6 +19,7 @@ import torch
 from torch import nn
 
 from predictor import ForecastError
+from trends import TrendsError, prepare_trends
 
 FIELDS = {"close": "Close", "volume": "Volume", "high": "High", "low": "Low"}
 PRICE_FIELDS = {"close", "high", "low"}
@@ -118,7 +119,7 @@ def _window_minmax(windows):
     return scaled.astype(np.float32)
 
 
-def build_windows(panel, fields, context_window, horizon, target_type):
+def build_windows(panel, fields, context_window, horizon, target_type, extra=None):
     """Build inputs (samples, days, channels), targets (samples, stocks) and origin positions.
 
     Channels are ordered field by field: all closes, then all volumes, highs, lows.
@@ -127,6 +128,12 @@ def build_windows(panel, fields, context_window, horizon, target_type):
     """
     ordered = ["close", *[name for name in fields if name != "close"]]
     values = np.concatenate([panel[name].to_numpy(dtype=np.float32) for name in ordered], axis=1)
+    n_trend = 0
+    if extra is not None:
+        if not extra.index.equals(panel["close"].index):
+            raise ForecastError("The Google Trends inputs are not aligned with the trading days.")
+        values = np.concatenate([values, extra.to_numpy(dtype=np.float32)], axis=1)
+        n_trend = extra.shape[1]
     windows = np.lib.stride_tricks.sliding_window_view(values, context_window, axis=0).transpose(0, 2, 1)
     X = _window_minmax(windows)
     origins = np.arange(context_window - 1, len(values))
@@ -137,7 +144,7 @@ def build_windows(panel, fields, context_window, horizon, target_type):
         upcoming = close[position + 1:position + horizon + 1]
         future[position] = upcoming.mean(axis=0) if target_type == "average" else upcoming[-1]
     targets = future / close - 1
-    channel_fields = [name for name in ordered for _ in range(close.shape[1])]
+    channel_fields = [name for name in ordered for _ in range(close.shape[1])] + ["trend"] * n_trend
     return X, targets[origins].astype(np.float32), origins, channel_fields
 
 
@@ -537,7 +544,7 @@ def _run_members(X, y, candidates, channel_fields, settings, context_window, pha
         X_train, y_train = _with_mirror(X[train_idx], y[train_idx], channel_fields, training["augment_inverted"])
 
         def poll(update=None, number=number):
-            action = control.pending_action(context_window, number) if control else None
+            action = control.pending_action(phase, context_window, number) if control else None
             if action == "discard":
                 raise MemberSkipped("user", "Discarded by you")
             if (update and threshold and update.get("val_loss") is not None and update["epoch"] >= grace
@@ -559,7 +566,7 @@ def _run_members(X, y, candidates, channel_fields, settings, context_window, pha
               "members": count, "architecture": description, "training_samples": int(len(X_train)),
               "validation_samples": int(len(val_idx))})
         try:
-            if control and control.pending_action(context_window, number) == "discard":
+            if control and control.pending_action(phase, context_window, number) == "discard":
                 raise MemberSkipped("user", "Skipped before it started")
             member, train_losses, val_losses, best_epoch = _train_network(
                 X_train, y_train, X[val_idx], y[val_idx], arch, training, on_epoch=on_epoch,
@@ -606,35 +613,60 @@ def _run_members(X, y, candidates, channel_fields, settings, context_window, pha
 
 
 def _prepare(histories, settings, context_window):
+    """Align the stocks, optionally add Google Trends channels, and build the training windows.
+
+    When trends are configured the stock history is always trimmed to where every search term has a
+    value, even in the comparison run that does not use them (``use`` False), so both runs see the same days.
+    """
     panel, kept, excluded = assemble_panel(histories, settings["fields"])
+    extra, trend_info = None, None
+    trends = settings.get("trends")
+    if trends:
+        try:
+            aligned, dropped = prepare_trends(trends["weekly"], panel["close"].index, trends["terms"])
+        except TrendsError as exc:
+            raise ForecastError(str(exc)) from exc
+        start = aligned.index[0]
+        panel = {name: frame.loc[frame.index >= start] for name, frame in panel.items()}
+        if len(panel["close"]) < 120:
+            raise ForecastError("Fewer than 120 trading days remain where Google Trends has data. Use fewer or different search terms.")
+        trend_info = {"terms": list(aligned.columns), "dropped": dropped, "start": start.strftime("%Y-%m-%d")}
+        if trends.get("use", True):
+            extra = aligned.loc[panel["close"].index]
     X, y, origins, channel_fields = build_windows(
-        panel, settings["fields"], context_window, settings["horizon"], settings["target_type"]
+        panel, settings["fields"], context_window, settings["horizon"], settings["target_type"], extra
     )
-    return panel, kept, excluded, X, y, origins, channel_fields
+    return panel, kept, excluded, X, y, origins, channel_fields, extra, trend_info
 
 
-def dependence_matrix(members, X, n_stocks, seed=0):
+def dependence_matrix(members, X, n_stocks, n_extra=0, seed=0):
     """How much each stock's prediction relies on each stock's prices, as shares that sum to 1 per target.
 
     Permutation test: for stock j, its price/volume channels are shuffled across examples (so they no
     longer match the other stocks' windows) and we measure how far every stock's ensemble prediction
     moves. ``share[i][j]`` is the part of target i's total movement caused by shuffling stock j.
-    This describes what the trained model uses, not a causal link between the companies.
+    The last ``n_extra`` channels (Google Trends terms) are extra sources: the result has one column per
+    stock followed by one per search term. This describes what the trained model uses, not a causal link.
     """
     rng = np.random.default_rng(seed)
     base = np.mean([member.predict(X) for member in members], axis=0)
-    fields = X.shape[2] // n_stocks
+    stock_channels = X.shape[2] - n_extra
+    fields = stock_channels // n_stocks
     permutation = rng.permutation(len(X))
     shuffled_source = X[permutation]
-    movement = np.zeros((n_stocks, n_stocks))
-    for source in range(n_stocks):
-        columns = [field * n_stocks + source for field in range(fields)]
+    sources = n_stocks + n_extra
+    movement = np.zeros((n_stocks, sources))
+    for source in range(sources):
+        if source < n_stocks:
+            columns = [field * n_stocks + source for field in range(fields)]
+        else:
+            columns = [stock_channels + source - n_stocks]
         changed = X.copy()
         changed[:, :, columns] = shuffled_source[:, :, columns]
         shifted = np.mean([member.predict(changed) for member in members], axis=0)
         movement[:, source] = np.mean(np.abs(shifted - base), axis=0)
     totals = movement.sum(axis=1, keepdims=True)
-    return np.where(totals > 0, movement / np.where(totals > 0, totals, 1.0), 1.0 / n_stocks)
+    return np.where(totals > 0, movement / np.where(totals > 0, totals, 1.0), 1.0 / sources)
 
 
 def return_correlation(close_prices):
@@ -646,13 +678,29 @@ def return_correlation(close_prices):
     return np.nan_to_num(matrix, nan=0.0)
 
 
-def evaluate_joint(histories, settings, context_window, test_months, emit=lambda event: None):
+def trend_correlation(close_prices, extra, days=5):
+    """Correlation between how unusual a term's searching is and each stock's next-5-day return."""
+    forward = (close_prices.shift(-days) / close_prices - 1).to_numpy()
+    terms = extra.to_numpy()
+    matrix = np.zeros((forward.shape[1], terms.shape[1]))
+    for stock in range(forward.shape[1]):
+        for term in range(terms.shape[1]):
+            ok = np.isfinite(forward[:, stock]) & np.isfinite(terms[:, term])
+            if ok.sum() > 10 and forward[ok, stock].std() > 0 and terms[ok, term].std() > 0:
+                matrix[stock, term] = np.corrcoef(forward[ok, stock], terms[ok, term])[0, 1]
+    return matrix
+
+
+def evaluate_joint(histories, settings, context_window, test_months, emit=lambda event: None,
+                   phase="evaluate", full=True):
     """Hide the last ``test_months`` months, train the joint ensemble on what came before,
     and score every stock's forecasts over the hidden months.
 
     After each member finishes, a ``partial`` event carries the grade of the ensemble so far.
+    ``phase`` labels the run in progress events ("baseline" for the no-trends comparison run), and with
+    ``full`` False the extra analyses (member subsets, dependence) are skipped.
     """
-    panel, kept, excluded, X, y, origins, channel_fields = _prepare(histories, settings, context_window)
+    panel, kept, excluded, X, y, origins, channel_fields, extra, trend_info = _prepare(histories, settings, context_window)
     dates = panel["close"].index
     horizon = settings["horizon"]
     hidden_start = int(dates.searchsorted(dates[-1] - pd.DateOffset(months=test_months)))
@@ -736,25 +784,32 @@ def evaluate_joint(histories, settings, context_window, test_months, emit=lambda
 
     def on_member(members, info):
         member_predictions.append(members[-1].predict(X[test_indices]))
-        emit({"type": "partial", "phase": "evaluate", "context_window": context_window,
-              "members_done": len(members), "members": settings["ensemble_members"],
-              "results": build_results(info), "subsets": subset_grades(info)})
+        if full:
+            emit({"type": "partial", "phase": phase, "context_window": context_window,
+                  "members_done": len(members), "members": settings["ensemble_members"],
+                  "results": build_results(info), "subsets": subset_grades(info)})
 
     members, info, skipped = _run_members(
-        X, y, train_candidates, channel_fields, settings, context_window, "evaluate", emit, on_member=on_member,
+        X, y, train_candidates, channel_fields, settings, context_window, phase, emit, on_member=on_member,
     )
+    if not full:
+        return build_results(info), excluded, _public_info(info), skipped, {"subsets": [], "dependence": None, "trends": trend_info}
     emit({"type": "dependence_start", "context_window": context_window})
     # A spread-out sample of the hidden-month windows keeps the 116 permutation passes quick.
     sample = test_indices[np.linspace(0, len(test_indices) - 1, min(len(test_indices), 48)).astype(int)]
-    share = dependence_matrix(members, X[sample], len(kept))
+    n_extra = 0 if extra is None else extra.shape[1]
+    share = dependence_matrix(members, X[sample], len(kept), n_extra)
     correlation = return_correlation(panel["close"])
     extras = {
         "subsets": subset_grades(info),
+        "trends": trend_info,
         "dependence": {
             "tickers": list(kept),
+            "terms": [] if extra is None else list(extra.columns),
             "samples": int(len(sample)),
             "share": np.round(share, 4).tolist(),
             "correlation": np.round(correlation, 3).tolist(),
+            "trend_correlation": [] if extra is None else np.round(trend_correlation(panel["close"], extra), 3).tolist(),
         },
     }
     return build_results(info), excluded, _public_info(info), skipped, extras
@@ -765,7 +820,7 @@ def train_final_joint(histories, settings, context_window, emit=lambda event: No
 
     After each member finishes, a ``partial`` event carries the forecasts of the ensemble so far.
     """
-    panel, kept, excluded, X, y, origins, channel_fields = _prepare(histories, settings, context_window)
+    panel, kept, excluded, X, y, origins, channel_fields, extra, trend_info = _prepare(histories, settings, context_window)
     candidates = np.flatnonzero(~np.isnan(y).any(axis=1))
     if len(candidates) < 60:
         raise ForecastError("There is not enough history to train the final model.")

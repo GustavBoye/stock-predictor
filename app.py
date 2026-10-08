@@ -22,6 +22,7 @@ from joint_model import (
     training_threads,
 )
 from predictor import HISTORY_YEARS, ForecastError, fetch_history
+from trends import DEFAULT_TERMS, fetch_missing, normalize_terms, term_states, trends_cache
 
 app = Flask(__name__)
 
@@ -198,7 +199,18 @@ def parse_model_options(payload):
     if not isinstance(refresh_data, bool):
         raise ValueError("The refresh-data setting must be true or false.")
 
+    trends_enabled = payload.get("trends_enabled", False)
+    trends_compare = payload.get("trends_compare", True)
+    if not isinstance(trends_enabled, bool) or not isinstance(trends_compare, bool):
+        raise ValueError("The Google Trends switches must be true or false.")
+    trend_terms = []
+    if trends_enabled:
+        trend_terms = normalize_terms(payload.get("trend_terms", DEFAULT_TERMS))
+        if not trend_terms:
+            raise ValueError("Add at least one Google Trends search term, or switch Google Trends off in Step 1.")
+
     return {
+        "trends": {"enabled": trends_enabled, "terms": trend_terms, "compare": trends_compare and trends_enabled},
         "period": parse_period(payload),
         "horizon": horizon,
         "target_type": target_type,
@@ -275,7 +287,7 @@ def run_for_tickers(tickers, operation):
 
 @app.get("/")
 def dashboard():
-    return render_template("index.html", tickers=DEFAULT_TICKERS)
+    return render_template("index.html", tickers=DEFAULT_TICKERS, trend_terms=DEFAULT_TERMS)
 
 
 @app.get("/api/cache")
@@ -443,7 +455,7 @@ def load_histories(tickers, options, emit):
     return histories, failures
 
 
-def evaluation_payload(tickers, options, test_months, results, failures, members=None):
+def evaluation_payload(tickers, options, test_months, results, failures, members=None, trends_info=None, baseline=None):
     return {
         "results": sorted(results, key=lambda item: (item["ticker"], item["context_window"])),
         "failures": failures,
@@ -455,10 +467,12 @@ def evaluation_payload(tickers, options, test_months, results, failures, members
         "context_windows": options["context_windows"],
         "ensemble_members": options["ensemble_members"],
         "target_type": options["target_type"],
+        "trends": trends_info,
+        "baseline": baseline or [],
     }
 
 
-def final_payload(tickers, options, results, failures, members=None):
+def final_payload(tickers, options, results, failures, members=None, trends_info=None):
     return {
         "results": sorted(results, key=lambda item: (item["ticker"], item["context_window"])),
         "failures": failures,
@@ -467,8 +481,27 @@ def final_payload(tickers, options, results, failures, members=None):
         "horizon": options["horizon"],
         "context_windows": options["context_windows"],
         "ensemble_members": options["ensemble_members"],
+        "trends": trends_info,
         "cache": price_history_cache.summary(),
     }
+
+
+def trends_inputs(options, use=True):
+    """The saved weekly Google Trends series for the selected terms, or None when Trends is off."""
+    trends = options["trends"]
+    if not trends["enabled"]:
+        return None
+    weekly = trends_cache.load(trends["terms"])
+    missing = [term for term in trends["terms"] if term not in weekly.columns]
+    if missing:
+        shown = ", ".join(f"“{term}”" for term in missing[:5]) + ("…" if len(missing) > 5 else "")
+        raise ForecastError(f"Google Trends data is missing for {shown}. Fetch the search terms in Step 1 first.")
+    return {"weekly": weekly, "terms": trends["terms"], "use": use}
+
+
+def _light(results):
+    keys = ("ticker", "context_window", "test_mae", "baseline_mae", "direction_accuracy", "test_samples")
+    return [{key: item[key] for key in keys} for item in results]
 
 
 def _with_partial_response(emit, finished_results, build_response, finished_members=()):
@@ -485,21 +518,24 @@ def _with_partial_response(emit, finished_results, build_response, finished_memb
 
 
 def run_evaluation_job(tickers, options, test_months, emit, control=None):
-    options = {**options, "control": control}
     histories, failures = load_histories(tickers, options, emit)
-    results, members, skipped_all = [], [], []
-    excluded_all = {}
+    inputs = trends_inputs(options)
+    compare = bool(inputs) and options["trends"]["compare"]
+    results, members, baseline, excluded_all = [], [], [], {}
+    trend_report = None
     for context_window in options["context_windows"]:
         window_emit = _with_partial_response(
             emit, results,
             lambda partial, so_far: evaluation_payload(tickers, options, test_months, partial, failures, so_far),
             members,
         )
+        settings = {**options, "control": control, "trends": inputs}
         window_results, excluded, info, skipped, extras = evaluate_joint(
-            histories, options, context_window, test_months, window_emit,
+            histories, settings, context_window, test_months, window_emit,
         )
         excluded_all.update(excluded)
         results.extend(window_results)
+        trend_report = extras.get("trends") or trend_report
         members.append({
             "context_window": context_window, "members": info, "skipped": skipped,
             "subsets": extras["subsets"], "dependence": extras["dependence"],
@@ -510,25 +546,37 @@ def run_evaluation_job(tickers, options, test_months, emit, control=None):
                 "test_mae": item["test_mae"], "baseline_mae": item["baseline_mae"],
                 "direction_accuracy": item["direction_accuracy"], "test_samples": item["test_samples"],
             })
+        if compare:
+            # The same ensemble recipe on the identical days, but without the search-term channels.
+            emit({"type": "comparison_start", "context_window": context_window})
+            plain = {**options, "control": control, "trends": {**inputs, "use": False}}
+            plain_results, _, _, _, _ = evaluate_joint(
+                histories, plain, context_window, test_months, emit, phase="baseline", full=False,
+            )
+            baseline.extend(_light(plain_results))
     failures += [{"ticker": ticker, "error": reason} for ticker, reason in excluded_all.items()]
-    return evaluation_payload(tickers, options, test_months, results, failures, members)
+    info = None
+    if trend_report:
+        info = {**trend_report, "enabled": True, "compare": compare}
+    return evaluation_payload(tickers, options, test_months, results, failures, members, info, baseline)
 
 
 def run_final_job(tickers, options, emit, control=None):
-    options = {**options, "control": control}
     histories, failures = load_histories(tickers, options, emit)
-    results, members = [], []
-    excluded_all = {}
+    inputs = trends_inputs(options)
+    results, members, excluded_all = [], [], {}
+    trend_report = None
     for context_window in options["context_windows"]:
         window_emit = _with_partial_response(
             emit, results, lambda partial, so_far: final_payload(tickers, options, partial, failures),
         )
-        window_results, excluded, info, skipped = train_final_joint(histories, options, context_window, window_emit)
+        settings = {**options, "control": control, "trends": inputs}
+        window_results, excluded, info, skipped = train_final_joint(histories, settings, context_window, window_emit)
         excluded_all.update(excluded)
         results.extend(window_results)
         members.append({"context_window": context_window, "members": info, "skipped": skipped})
     failures += [{"ticker": ticker, "error": reason} for ticker, reason in excluded_all.items()]
-    return final_payload(tickers, options, results, failures, members)
+    return final_payload(tickers, options, results, failures, members, {"enabled": True} if inputs else None)
 
 
 JOBS = {}
@@ -542,9 +590,9 @@ class JobControl:
     def __init__(self, job):
         self.job = job
 
-    def pending_action(self, context_window, member):
+    def pending_action(self, phase, context_window, member):
         with JOBS_LOCK:
-            return self.job["actions"].get((context_window, member))
+            return self.job["actions"].get((phase, context_window, member))
 
 
 def start_job(kind, work, total_networks, max_epochs):
@@ -618,7 +666,11 @@ def start_evaluation():
             raise ValueError("Choose a 1 to 5 month untouched test period.")
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    total = options["ensemble_members"] * len(options["context_windows"])
+    try:
+        trends_inputs(options)
+    except ForecastError as exc:
+        return jsonify(error=str(exc)), 400
+    total = options["ensemble_members"] * len(options["context_windows"]) * (2 if options["trends"]["compare"] else 1)
     return start_job(
         "evaluate",
         lambda emit, control: run_evaluation_job(tickers, options, test_months, emit, control),
@@ -631,6 +683,10 @@ def start_final_training():
     try:
         _, tickers, options = _job_request()
     except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    try:
+        trends_inputs(options)
+    except ForecastError as exc:
         return jsonify(error=str(exc)), 400
     total = options["ensemble_members"] * len(options["context_windows"])
     return start_job(
@@ -679,6 +735,40 @@ def cancel_job(job_id):
     return jsonify(ok=True)
 
 
+@app.get("/api/trends/status")
+def trends_status():
+    """Which of the chosen search terms are already saved, and how old they are (no Google requests)."""
+    try:
+        terms = normalize_terms(request.args.get("terms", ""))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    states = term_states(terms)
+    return jsonify(
+        terms=states,
+        suggested=DEFAULT_TERMS,
+        counts={name: sum(item["state"] == name for item in states) for name in ("saved", "stale", "missing", "low_volume")},
+    )
+
+
+@app.post("/api/trends/fetch")
+def trends_fetch():
+    """Download search terms from Google one at a time, slowly, in the background."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Send a JSON object with the search terms."), 400
+    try:
+        terms = normalize_terms(payload.get("terms", []))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    refresh = payload.get("refresh", False)
+    if not terms or not isinstance(refresh, bool):
+        return jsonify(error="Add at least one search term first."), 400
+    todo = terms if refresh else [item["term"] for item in term_states(terms) if item["state"] == "missing"]
+    if not todo:
+        return jsonify(error="Every term is already saved. Use Refresh to download them again."), 400
+    return start_job("trends", lambda emit, control: fetch_missing(todo, emit=emit), len(todo), 0)
+
+
 @app.post("/api/jobs/<job_id>/skip")
 def skip_member(job_id):
     """Ask a running job to discard one ensemble member, or to end it early keeping its best weights."""
@@ -691,13 +781,15 @@ def skip_member(job_id):
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     action = payload.get("action", "discard")
+    if payload.get("phase", "evaluate") not in {"evaluate", "baseline", "final"}:
+        return jsonify(error="Unknown training phase."), 400
     if action not in {"discard", "stop"} or member < 1 or context_window < 1:
         return jsonify(error="Choose a member and an action of 'discard' or 'stop'."), 400
     with JOBS_LOCK:
         job = JOBS.get(job_id)
         if job is None:
             return jsonify(error="Unknown or expired run."), 404
-        job["actions"][(context_window, member)] = action
+        job["actions"][(payload.get("phase", "evaluate"), context_window, member)] = action
     return jsonify(ok=True)
 
 

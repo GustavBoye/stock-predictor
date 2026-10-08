@@ -17,6 +17,7 @@ from joint_model import (
     mirror_windows,
     return_correlation,
     summarize_network,
+    trend_correlation,
     train_final_joint,
 )
 
@@ -214,7 +215,7 @@ class JointModelTests(unittest.TestCase):
 
     def test_user_can_discard_a_member_and_stop_another_early(self):
         class Control:
-            def pending_action(self, window, member):
+            def pending_action(self, phase, window, member):
                 return {1: "discard", 2: "stop"}.get(member)
 
         events = []
@@ -254,6 +255,83 @@ class JointModelTests(unittest.TestCase):
         )
         self.assertEqual(len(info), 2)
         self.assertEqual(skipped, [])
+
+    # ---- Google Trends inputs
+    def trends_settings(self, use=True, terms=("recession", "inflation")):
+        rng = np.random.default_rng(5)
+        weeks = pd.date_range("2023-01-01", periods=190, freq="7D")  # Sundays
+        weekly = pd.DataFrame({term: np.clip(50 + np.cumsum(rng.normal(0, 4, len(weeks))), 3, 100).round() for term in terms}, index=weeks)
+        return {"weekly": weekly, "terms": list(terms), "use": use}
+
+    def test_trend_terms_become_extra_channels_after_the_stock_channels(self):
+        histories = make_histories(count=3)
+        panel, _, _ = assemble_panel(histories, ["close", "volume"])
+        extra = pd.DataFrame({"a": 0.5, "b": -0.5}, index=panel["close"].index)
+
+        X, y, origins, channel_fields = build_windows(panel, ["close", "volume"], 16, 5, "average", extra)
+
+        self.assertEqual(X.shape[2], 3 * 2 + 2)
+        self.assertEqual(channel_fields[-2:], ["trend", "trend"])
+        self.assertEqual(y.shape[1], 3)
+        with self.assertRaises(Exception):
+            build_windows(panel, ["close", "volume"], 16, 5, "average", extra.iloc[5:])
+
+    def test_dependence_includes_search_terms_as_sources(self):
+        n_stocks, n_terms = 3, 2
+
+        class Reads:
+            """Stock 0's prediction depends only on search term 1 (the last channel)."""
+            def predict(self, X):
+                out = np.zeros((len(X), n_stocks))
+                out[:, 0] = X[:, -1, -1]
+                return out
+
+        X = np.random.default_rng(0).random((60, 8, n_stocks * 2 + n_terms)).astype(np.float32)
+        share = dependence_matrix([Reads()], X, n_stocks, n_terms)
+
+        self.assertEqual(share.shape, (3, 5))
+        self.assertGreater(share[0, 4], 0.95)
+        self.assertLess(share[0, 3], 0.01)
+
+    def test_trend_correlation_finds_a_term_that_predicts_the_next_week(self):
+        index = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=300)
+        signal = np.repeat(np.random.default_rng(2).normal(0, 1, 60), 5)  # a value held for each 5-day block
+        returns = np.roll(signal, 1) * 0.01  # each day's return follows the previous day's term value
+        close = pd.DataFrame({"S": 100 * np.cumprod(1 + returns)}, index=index)
+        extra = pd.DataFrame({"term": signal}, index=index)
+
+        self.assertGreater(trend_correlation(close, extra)[0, 0], 0.5)
+
+    def test_trends_run_adds_channels_and_is_compared_on_identical_days(self):
+        histories = make_histories(count=4, days=600)
+        with_trends, _, _, _, extras = evaluate_joint(
+            histories, settings(ensemble_members=2, trends=self.trends_settings(use=True)), 16, 3,
+        )
+        events = []
+        without, _, _, _, light = evaluate_joint(
+            histories, settings(ensemble_members=2, trends=self.trends_settings(use=False)), 16, 3,
+            events.append, phase="baseline", full=False,
+        )
+
+        dependence = extras["dependence"]
+        self.assertEqual(dependence["terms"], ["recession", "inflation"])
+        self.assertEqual(np.array(dependence["share"]).shape, (4, 4 + 2))
+        self.assertEqual(np.array(dependence["trend_correlation"]).shape, (4, 2))
+        self.assertAlmostEqual(sum(dependence["share"][0]), 1.0, places=2)
+        self.assertEqual(extras["trends"]["terms"], ["recession", "inflation"])
+        # both arms are trimmed to the same days, so they are graded on the same windows
+        self.assertEqual(with_trends[0]["training_samples"], without[0]["training_samples"])
+        self.assertEqual(with_trends[0]["test_samples"], without[0]["test_samples"])
+        self.assertTrue(all(event["phase"] == "baseline" for event in events if "phase" in event))
+        self.assertFalse(any(event["type"] == "partial" for event in events))
+        self.assertIsNone(light["dependence"])
+
+    def test_unusable_trend_terms_stop_the_run_with_a_clear_message(self):
+        settings_with_flat = settings(trends={"weekly": pd.DataFrame({"flat": 0.0}, index=pd.date_range("2023-01-01", periods=190, freq="7D")),
+                                              "terms": ["flat"], "use": True})
+        with self.assertRaises(Exception) as caught:
+            evaluate_joint(make_histories(count=3, days=600), settings_with_flat, 16, 3)
+        self.assertIn("usable data", str(caught.exception))
 
 
 if __name__ == "__main__":
