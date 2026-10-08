@@ -22,7 +22,9 @@ from joint_model import (
     training_threads,
 )
 from predictor import HISTORY_YEARS, ForecastError, fetch_history
-from trends import DEFAULT_TERMS, fetch_missing, normalize_terms, term_states, trends_cache
+from trends import (
+    DEFAULT_TERMS, TERM_GROUPS, fetch_missing, low_volume, normalize_terms, term_states, trends_cache, weekly_features,
+)
 
 app = Flask(__name__)
 
@@ -287,7 +289,7 @@ def run_for_tickers(tickers, operation):
 
 @app.get("/")
 def dashboard():
-    return render_template("index.html", tickers=DEFAULT_TICKERS, trend_terms=DEFAULT_TERMS)
+    return render_template("index.html", tickers=DEFAULT_TICKERS, trend_terms=DEFAULT_TERMS, term_groups=TERM_GROUPS)
 
 
 @app.get("/api/cache")
@@ -746,8 +748,84 @@ def trends_status():
     return jsonify(
         terms=states,
         suggested=DEFAULT_TERMS,
+        groups=TERM_GROUPS,
         counts={name: sum(item["state"] == name for item in states) for name in ("saved", "stale", "missing", "low_volume")},
     )
+
+
+LEAD_LAG_WEEKS = 4
+
+
+def _finite(values):
+    return [None if pd.isna(value) else round(float(value), 4) for value in values]
+
+
+@app.get("/api/trends/series")
+def trends_series():
+    """One saved search term for the preview charts, optionally against one stock (lead-lag correlation)."""
+    try:
+        terms = normalize_terms(request.args.get("term", ""))
+        ticker = request.args.get("ticker")
+        ticker = parse_tickers({"tickers": [ticker]})[0] if ticker else None
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    if len(terms) != 1:
+        return jsonify(error="Choose one search term."), 400
+    term = terms[0]
+    weekly = trends_cache.load([term])
+    if term not in weekly.columns:
+        return jsonify(error=f"“{term}” has not been fetched yet."), 404
+    series = weekly[term].dropna()
+    z = weekly_features(weekly[[term]])[term]
+    log = trends_cache.log([term])[term]
+    fetched = datetime.fromisoformat(log["fetched_at"])
+    age_days = (datetime.now(timezone.utc) - fetched).total_seconds() / 86400
+    newest_available = series.index[-1] + pd.DateOffset(days=7)
+    behind = (pd.Timestamp.now().normalize() - newest_available).days
+    checks = [
+        {"label": "Enough weeks saved", "ok": len(series) >= 200,
+         "detail": f"{len(series)} weeks from {series.index[0]:%Y-%m-%d} to {series.index[-1]:%Y-%m-%d}."},
+        {"label": "Enough search volume", "ok": not low_volume(series),
+         "detail": "Google reports real numbers for this term." if not low_volume(series)
+         else "Mostly zeros or very few distinct values, so the model ignores this term."},
+        {"label": "Reasonably recent", "ok": behind <= 14,
+         "detail": f"Newest complete week is usable from {newest_available:%Y-%m-%d} ({max(behind, 0)} days ago)."},
+        {"label": "Fetched recently", "ok": age_days <= 7, "detail": f"Downloaded {age_days:.0f} days ago." if age_days >= 1 else "Downloaded today."},
+    ]
+    payload = {
+        "term": term,
+        "dates": [day.strftime("%Y-%m-%d") for day in series.index],
+        "value": _finite(series),
+        "z": _finite(z.reindex(series.index)),
+        "available": [(day + pd.DateOffset(days=7)).strftime("%Y-%m-%d") for day in series.index],
+        "checks": checks,
+        "fetched_at": log["fetched_at"],
+    }
+    if ticker:
+        prices = price_history_cache.load(ticker)
+        if prices.empty:
+            payload["stock_error"] = f"No saved prices for {ticker}."
+            return jsonify(payload)
+        weekly_close = prices["Close"].astype(float).resample("W-SAT").last()
+        weekly_close.index = weekly_close.index - pd.DateOffset(days=6)  # label each week by its Sunday, like Google
+        close = weekly_close.reindex(series.index)
+        returns = weekly_close.pct_change()
+        lags, correlations = [], []
+        for lag in range(-LEAD_LAG_WEEKS, LEAD_LAG_WEEKS + 1):
+            # lag k > 0: the search score of week t against the stock's return k weeks later
+            aligned = pd.concat([z.reindex(series.index), returns.shift(-lag).reindex(series.index)], axis=1).dropna()
+            lags.append(lag)
+            correlations.append(None if len(aligned) < 20 else round(float(aligned.iloc[:, 0].corr(aligned.iloc[:, 1])), 3))
+        overlap = pd.concat([z.reindex(series.index), returns.reindex(series.index)], axis=1).dropna()
+        payload["stock"] = {
+            "ticker": ticker,
+            "close": _finite(close),
+            "lags": lags,
+            "correlation": correlations,
+            "samples": int(len(overlap)),
+            "noise_band": round(2 / max(len(overlap), 1) ** 0.5, 3),
+        }
+    return jsonify(payload)
 
 
 @app.post("/api/trends/fetch")

@@ -386,3 +386,92 @@ function drawVolumeChart(container, data) {
   label.textContent = new Intl.NumberFormat(undefined, { notation: "compact" }).format(peak);
   svg.setAttribute("aria-label", `${data.ticker} daily volume`);
 }
+
+// ---- Weekly series with gaps, optional guide lines (used for Google Trends and weekly stock prices).
+function drawWeeklySeries(container, { dates, values, color, format, guides = [], extra, height = 190, label }) {
+  const width = 720, margin = { left: 58, right: 12, top: 10, bottom: 24 };
+  const { svg, tip } = chartFrame(container, width, height);
+  const finite = values.filter((value) => value !== null && value !== undefined);
+  if (!finite.length) {
+    container.replaceChildren();
+    const note = document.createElement("p");
+    note.className = "chart-empty";
+    note.textContent = "No data to draw yet.";
+    container.append(note);
+    return;
+  }
+  const ticks = niceTicks(Math.min(...finite, ...guides.map((guide) => guide.value)), Math.max(...finite, ...guides.map((guide) => guide.value)));
+  const low = ticks[0], high = ticks[ticks.length - 1];
+  const x = (index) => margin.left + (index / Math.max(dates.length - 1, 1)) * (width - margin.left - margin.right);
+  const y = (value) => margin.top + (1 - (value - low) / (high - low)) * (height - margin.top - margin.bottom);
+  drawGrid(svg, ticks, y, margin.left, width - margin.right, format);
+  for (const guide of guides) {
+    svgNode("line", { x1: margin.left, x2: width - margin.right, y1: y(guide.value), y2: y(guide.value), stroke: guide.color || "#9aa9a6", "stroke-dasharray": "4 3", "stroke-width": 1.2 }, svg);
+    const text = svgNode("text", { x: width - margin.right - 2, y: y(guide.value) - 3, "text-anchor": "end", class: "chart-axis" }, svg);
+    text.textContent = guide.label;
+  }
+  for (const index of new Set([0, Math.floor((dates.length - 1) / 2), dates.length - 1])) {
+    const text = svgNode("text", { x: x(index), y: height - 6, class: "chart-axis", "text-anchor": index === 0 ? "start" : index === dates.length - 1 ? "end" : "middle" }, svg);
+    text.textContent = dates[index];
+  }
+  let path = "";
+  let drawing = false;
+  values.forEach((value, index) => {
+    if (value === null || value === undefined) { drawing = false; return; }
+    path += `${drawing ? "L" : "M"}${x(index).toFixed(1)},${y(value).toFixed(1)}`;
+    drawing = true;
+  });
+  svgNode("path", { d: path, fill: "none", stroke: color, "stroke-width": 1.8, "stroke-linejoin": "round" }, svg);
+  const guide = svgNode("line", { y1: margin.top, y2: height - margin.bottom, stroke: "#9aa9a6", "stroke-dasharray": "3 3", visibility: "hidden" }, svg);
+  const dot = svgNode("circle", { r: 4, fill: color, stroke: "#fff", "stroke-width": 2, visibility: "hidden" }, svg);
+  const overlay = svgNode("rect", { x: margin.left, y: margin.top, width: width - margin.left - margin.right, height: height - margin.top - margin.bottom, fill: "transparent" }, svg);
+  overlay.addEventListener("mousemove", (event) => {
+    const box = svg.getBoundingClientRect();
+    const position = ((event.clientX - box.left) / box.width) * width;
+    let index = Math.round(((position - margin.left) / (width - margin.left - margin.right)) * (dates.length - 1));
+    index = Math.max(0, Math.min(dates.length - 1, index));
+    if (values[index] === null || values[index] === undefined) { tip.hidden = true; return; }
+    guide.setAttribute("x1", x(index)); guide.setAttribute("x2", x(index)); guide.setAttribute("visibility", "visible");
+    dot.setAttribute("cx", x(index)); dot.setAttribute("cy", y(values[index])); dot.setAttribute("visibility", "visible");
+    showTip(container, tip, event, [`Week of ${dates[index]}`, `${label}: ${format(values[index])}`, ...(extra ? [extra(index)] : [])]);
+  });
+  overlay.addEventListener("mouseleave", () => { tip.hidden = true; guide.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); });
+  svg.setAttribute("aria-label", label);
+}
+
+// ---- Lead-lag: correlation between a search term's score and a stock's return k weeks later.
+function drawLeadLag(container, { lags, correlations, band, ticker, term }) {
+  const width = 480, height = 240, margin = { left: 52, right: 12, top: 16, bottom: 44 };
+  const { svg, tip } = chartFrame(container, width, height);
+  const finite = correlations.filter((value) => value !== null);
+  const limit = Math.max(band * 1.6, ...finite.map(Math.abs), 0.2);
+  const ticks = niceTicks(-limit, limit, 5);
+  const low = ticks[0], high = ticks[ticks.length - 1];
+  const y = (value) => margin.top + (1 - (value - low) / (high - low)) * (height - margin.top - margin.bottom);
+  drawGrid(svg, ticks, y, margin.left, width - margin.right, (value) => (value > 0 ? "+" : "") + value.toFixed(2));
+  svgNode("rect", { x: margin.left, y: y(band), width: width - margin.left - margin.right, height: y(-band) - y(band), fill: "#e9eeec", opacity: 0.85 }, svg);
+  const bandLabel = svgNode("text", { x: width - margin.right - 4, y: y(band) - 3, "text-anchor": "end", class: "chart-axis" }, svg);
+  bandLabel.textContent = `noise band ±${band.toFixed(2)}`;
+  const slot = (width - margin.left - margin.right) / lags.length;
+  lags.forEach((lag, index) => {
+    const value = correlations[index];
+    const centre = margin.left + index * slot + slot / 2;
+    const text = svgNode("text", { x: centre, y: height - margin.bottom + 14, "text-anchor": "middle", class: "chart-axis" }, svg);
+    text.textContent = lag === 0 ? "same" : `${lag > 0 ? "+" : "−"}${Math.abs(lag)}w`;
+    if (value === null) return;
+    const strong = Math.abs(value) > band;
+    const bar = svgNode("rect", {
+      x: centre - slot * 0.32, y: Math.min(y(value), y(0)), width: slot * 0.64, height: Math.max(Math.abs(y(value) - y(0)), 1), rx: 2,
+      fill: lag > 0 ? chartColors.predicted : "#8a999c", opacity: strong ? 1 : 0.4,
+    }, svg);
+    bar.addEventListener("mousemove", (event) => showTip(container, tip, event, [
+      lag === 0 ? "Same week" : lag > 0 ? `Search first, return ${lag} week${lag === 1 ? "" : "s"} later` : `Return first, search ${-lag} week${lag === -1 ? "" : "s"} later`,
+      `Correlation ${value >= 0 ? "+" : ""}${value.toFixed(3)}`,
+      strong ? "Outside the noise band" : "Inside the noise band: could be chance",
+    ]));
+    bar.addEventListener("mouseleave", () => { tip.hidden = true; });
+  });
+  const axis = svgNode("text", { x: (margin.left + width - margin.right) / 2, y: height - 6, "text-anchor": "middle", class: "chart-axis" }, svg);
+  axis.textContent = `← ${ticker} moved first      “${term}” searches moved first →`;
+  svg.setAttribute("aria-label", `Correlation between ${term} search interest and ${ticker} weekly return at different time offsets`);
+}

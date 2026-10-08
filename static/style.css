@@ -509,3 +509,33 @@ tr:hover td { background: #fbfdfc; }
 @media (max-width: 700px) { .flow-steps { grid-template-columns: 1fr; } }
 
 .trends-repeats { margin: 4px 17px 12px; }
+
+/* Term groups, term preview, contribution window */
+.group-head { margin: 14px 0 8px; }
+.group-head .preview-heading { margin: 0 0 3px; }
+.group-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; margin-bottom: 4px; }
+.group-card { display: flex; flex-direction: column; gap: 6px; padding: 11px 12px; border: 1px solid #e3ebe6; border-radius: 8px; background: #fff; }
+.group-card.partial { border-color: #cfe6da; }
+.group-card.full { border-color: #8fd0b1; background: #f5fcf8; }
+.group-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.group-card-head strong { font-size: 11px; color: #2d4144; }
+.group-card-head small { color: #8a9899; font-size: 9px; white-space: nowrap; }
+.group-card p { margin: 0; color: #6f7f80; font-size: 9px; line-height: 1.55; }
+.term-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.term-chip { border: 1px solid #dde7e2; border-radius: 99px; padding: 3px 8px; background: #fafcfb; color: #5d6f72; font-size: 9px; cursor: pointer; }
+.term-chip:hover { border-color: #94d1b5; }
+.term-chip.on { background: #e6f7f0; border-color: #7ccaa6; color: #0f6e4d; font-weight: 600; }
+.group-actions { display: flex; gap: 6px; margin-top: auto; }
+.tp-note { text-align: left; margin-top: 8px; }
+.tp-compare { border-top: 1px solid #eaf0ed; margin-top: 4px; }
+.tp-compare[hidden] { display: none; }
+.contrib-cards { padding: 4px 17px 6px; }
+.dep-row.clickable { cursor: pointer; }
+.dep-row.clickable:hover { background: #f6faf8; }
+.dep-row.selected { background: #fdf3df; box-shadow: inset 3px 0 0 #dd9b35; }
+.contrib-charts { padding-top: 0; }
+
+/* Rows that list search terms need a wider name column than tickers do */
+#dep-target .dep-row, #contribution-terms .dep-row,
+.dep-grid > div:has(#contribution-terms) .dep-head { grid-template-columns: 138px minmax(0, 1fr) 62px; }
+#dep-target .dep-row strong, #contribution-terms .dep-row strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -669,6 +669,43 @@ def dependence_matrix(members, X, n_stocks, n_extra=0, seed=0):
     return np.where(totals > 0, movement / np.where(totals > 0, totals, 1.0), 1.0 / sources)
 
 
+def term_usefulness(members, X, y, n_stocks, n_extra, repeats=3, seed=1):
+    """Does the hidden-months error get worse when the Google Trends inputs are shuffled?
+
+    For one term (and for all terms together) its channels are shuffled across the examples, which breaks
+    their link to the stock windows, and each stock's mean absolute error is compared with the original.
+    ``relative`` is the average change in error as a fraction of the original error (positive means the
+    inputs were helping), ``hurt`` how many stocks got worse. Averaged over a few different shuffles.
+    """
+    rng = np.random.default_rng(seed)
+    stock_channels = X.shape[2] - n_extra
+
+    def error(inputs):
+        predictions = np.mean([member.predict(inputs) for member in members], axis=0)
+        return np.mean(np.abs(y - predictions), axis=0)
+
+    base = error(X)
+    scale = np.where(base > 0, base, 1.0)
+
+    def shuffled_effect(columns):
+        changes = []
+        for _ in range(repeats):
+            permutation = rng.permutation(len(X))
+            changed = X.copy()
+            changed[:, :, columns] = X[permutation][:, :, columns]
+            changes.append(error(changed) - base)
+        delta = np.mean(changes, axis=0)
+        return {"relative": float(np.mean(delta / scale)), "hurt": int(np.sum(delta > 0))}
+
+    return {
+        "per_term": [shuffled_effect([stock_channels + term]) for term in range(n_extra)],
+        "all": shuffled_effect(list(range(stock_channels, stock_channels + n_extra))),
+        "samples": int(len(X)),
+        "repeats": repeats,
+        "stocks": int(n_stocks),
+    }
+
+
 def return_correlation(close_prices):
     """Pearson correlation of daily returns between every pair of stocks."""
     returns = close_prices.pct_change().dropna(how="all").fillna(0.0).to_numpy()
@@ -798,6 +835,10 @@ def evaluate_joint(histories, settings, context_window, test_months, emit=lambda
     # A spread-out sample of the hidden-month windows keeps the 116 permutation passes quick.
     sample = test_indices[np.linspace(0, len(test_indices) - 1, min(len(test_indices), 48)).astype(int)]
     n_extra = 0 if extra is None else extra.shape[1]
+    effect = None
+    if n_extra:
+        usefulness_sample = test_indices[np.linspace(0, len(test_indices) - 1, min(len(test_indices), 96)).astype(int)]
+        effect = term_usefulness(members, X[usefulness_sample], y[usefulness_sample], len(kept), n_extra)
     share = dependence_matrix(members, X[sample], len(kept), n_extra)
     correlation = return_correlation(panel["close"])
     extras = {
@@ -810,6 +851,7 @@ def evaluate_joint(histories, settings, context_window, test_months, emit=lambda
             "share": np.round(share, 4).tolist(),
             "correlation": np.round(correlation, 3).tolist(),
             "trend_correlation": [] if extra is None else np.round(trend_correlation(panel["close"], extra), 3).tolist(),
+            "term_effect": effect,
         },
     }
     return build_results(info), excluded, _public_info(info), skipped, extras

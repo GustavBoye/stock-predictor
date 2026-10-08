@@ -17,6 +17,7 @@ from joint_model import (
     mirror_windows,
     return_correlation,
     summarize_network,
+    term_usefulness,
     trend_correlation,
     train_final_joint,
 )
@@ -293,6 +294,25 @@ class JointModelTests(unittest.TestCase):
         self.assertGreater(share[0, 4], 0.95)
         self.assertLess(share[0, 3], 0.01)
 
+    def test_shuffling_a_useful_term_raises_the_error_but_a_useless_one_does_not(self):
+        n_stocks, n_terms = 3, 2
+        rng = np.random.default_rng(4)
+        X = rng.random((120, 8, n_stocks * 2 + n_terms)).astype(np.float32)
+        y = np.stack([X[:, -1, 6]] * n_stocks, axis=1)  # every stock's target is search term 0
+
+        class Reads:
+            def predict(self, inputs):
+                return np.stack([inputs[:, -1, 6] * 0.9] * n_stocks, axis=1)  # uses term 0 (channel 6), ignores term 1
+
+        effect = term_usefulness([Reads()], X, y, n_stocks, n_terms)
+
+        self.assertEqual(len(effect["per_term"]), 2)
+        self.assertGreater(effect["per_term"][0]["relative"], 1.0)   # error more than doubles
+        self.assertEqual(effect["per_term"][0]["hurt"], 3)
+        self.assertAlmostEqual(effect["per_term"][1]["relative"], 0.0, places=6)
+        self.assertGreater(effect["all"]["relative"], 1.0)
+        self.assertEqual((effect["samples"], effect["stocks"]), (120, 3))
+
     def test_trend_correlation_finds_a_term_that_predicts_the_next_week(self):
         index = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=300)
         signal = np.repeat(np.random.default_rng(2).normal(0, 1, 60), 5)  # a value held for each 5-day block
@@ -317,6 +337,8 @@ class JointModelTests(unittest.TestCase):
         self.assertEqual(dependence["terms"], ["recession", "inflation"])
         self.assertEqual(np.array(dependence["share"]).shape, (4, 4 + 2))
         self.assertEqual(np.array(dependence["trend_correlation"]).shape, (4, 2))
+        self.assertEqual(len(dependence["term_effect"]["per_term"]), 2)
+        self.assertEqual(dependence["term_effect"]["stocks"], 4)
         self.assertAlmostEqual(sum(dependence["share"][0]), 1.0, places=2)
         self.assertEqual(extras["trends"]["terms"], ["recession", "inflation"])
         # both arms are trimmed to the same days, so they are graded on the same windows

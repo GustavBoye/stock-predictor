@@ -351,7 +351,7 @@ function formatMinutes(minutes) {
 
 // ------------------------------------------------------------------ Google Trends (optional)
 
-const trendsState = { states: [], timer: null, jobId: null, fetching: false };
+const trendsState = { states: [], timer: null, jobId: null, fetching: false, request: 0 };
 const stateText = {
   saved: ["✓ Saved", "text-good"],
   stale: ["Saved · older than a week", "text-warn"],
@@ -415,20 +415,25 @@ async function refreshTrendsStatus() {
     return;
   }
   const terms = trendTerms();
-  $("#trends-term-count").textContent = `${terms.length} term${terms.length === 1 ? "" : "s"}`;
+  $("#trends-term-count").textContent = `${terms.length} of up to 60 terms${terms.length > 60 ? " — too many, remove some" : ""}`;
+  $("#trends-term-count").classList.toggle("field-error", terms.length > 60);
   if (!terms.length) {
+    trendsState.request += 1;  // drop any answer still on its way for an older version of the list
     trendsState.states = [];
     renderTrendsPanel();
     onSettingsChanged();
     return;
   }
+  const request = ++trendsState.request;
   try {
     const response = await fetch(`/api/trends/status?${new URLSearchParams({ terms: terms.join("\n") })}`);
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not read the saved search terms.");
+    if (request !== trendsState.request) return;  // a newer edit of the list is already being checked
     trendsState.states = data.terms;
     renderTrendsPanel();
   } catch (error) {
+    if (request !== trendsState.request) return;
     trendsState.states = [];
     showError("trends-status", error.message);
   }
@@ -443,7 +448,13 @@ function renderTrendsPanel() {
     const [label, className] = stateText[item.state];
     const age = item.age_days === null ? "—" : item.age_days < 1 ? "today" : `${Math.round(item.age_days)} day${Math.round(item.age_days) === 1 ? "" : "s"} ago`;
     const row = document.createElement("tr");
+    row.dataset.term = item.term;
     row.append(makeCell(item.term, "mono"), makeCell(item.weeks ? String(item.weeks) : "—", "mono muted"), makeCell(age, "mono muted"), makeCell(label, `mono ${className}`));
+    if (item.state !== "missing") {
+      row.className = "clickable-row";
+      row.title = `Show the weekly search interest for “${item.term}” and compare it with a stock`;
+      row.addEventListener("click", () => openTrendPreview(item.term));
+    }
     body.append(row);
   }
   const missing = trendCount("missing");
@@ -477,6 +488,7 @@ function renderTrendsPanel() {
   fetchButton.querySelector(".button-label").textContent = `Fetch ${missing} missing term${missing === 1 ? "" : "s"}`;
   $("#trends-refresh").hidden = trendsState.fetching || !states.length;
   $("#trends-stop").hidden = !trendsState.fetching;
+  renderTermGroups();
 }
 
 async function fetchTrends(refresh) {
@@ -549,6 +561,170 @@ async function stopTrendsFetch() {
   $("#trends-progress-text").textContent = "Stopping after the current term…";
   await fetch(`/api/jobs/${trendsState.jobId}/cancel`, { method: "POST" });
   $("#trends-stop").disabled = false;
+}
+
+// ---- Suggested term groups (one-click add) and the click-a-term preview
+function setTerms(list) {
+  $("#trend-terms").value = list.join("\n");
+  invalidateEvaluation();
+  renderTermGroups();
+  scheduleTrendsStatus();
+}
+
+function renderTermGroups() {
+  const host = $("#trend-groups");
+  if (!host) return;
+  host.replaceChildren();
+  const current = trendTerms();
+  const have = new Set(current.map((term) => term.toLowerCase()));
+  const known = new Map(trendsState.states.map((item) => [item.term.toLowerCase(), item.state]));
+  for (const [name, group] of Object.entries(window.TERM_GROUPS || {})) {
+    const inList = group.terms.filter((term) => have.has(term.toLowerCase())).length;
+    const card = document.createElement("div");
+    card.className = `group-card${inList === group.terms.length ? " full" : inList ? " partial" : ""}`;
+    const head = document.createElement("div");
+    head.className = "group-card-head";
+    const title = document.createElement("strong");
+    title.textContent = name;
+    const count = document.createElement("small");
+    count.textContent = `${inList} of ${group.terms.length} in your list`;
+    head.append(title, count);
+    const description = document.createElement("p");
+    description.textContent = group.description;
+    const chips = document.createElement("div");
+    chips.className = "term-chips";
+    for (const term of group.terms) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      const on = have.has(term.toLowerCase());
+      chip.className = `term-chip${on ? " on" : ""}`;
+      const state = known.get(term.toLowerCase());
+      chip.textContent = `${on && (state === "saved" || state === "stale") ? "✓ " : ""}${term}`;
+      chip.title = on ? "In your list — click to remove" : "Click to add";
+      chip.addEventListener("click", () => {
+        setTerms(on ? current.filter((item) => item.toLowerCase() !== term.toLowerCase()) : [...current, term]);
+      });
+      chips.append(chip);
+    }
+    const actions = document.createElement("div");
+    actions.className = "group-actions";
+    const addAll = document.createElement("button");
+    addAll.type = "button";
+    addAll.className = "member-button keep";
+    addAll.textContent = inList === group.terms.length ? "All added" : "Add all";
+    addAll.disabled = inList === group.terms.length;
+    addAll.addEventListener("click", () => setTerms([...current, ...group.terms.filter((term) => !have.has(term.toLowerCase()))]));
+    const removeAll = document.createElement("button");
+    removeAll.type = "button";
+    removeAll.className = "member-button drop";
+    removeAll.textContent = "Remove all";
+    removeAll.hidden = inList === 0;
+    removeAll.addEventListener("click", () => {
+      const drop = new Set(group.terms.map((term) => term.toLowerCase()));
+      setTerms(current.filter((term) => !drop.has(term.toLowerCase())));
+    });
+    actions.append(addAll, removeAll);
+    card.append(head, description, chips, actions);
+    host.append(card);
+  }
+}
+
+const trendPreview = { term: null, ticker: null, request: 0 };
+
+async function openTrendPreview(term) {
+  trendPreview.term = term;
+  const panel = $("#trend-preview");
+  panel.hidden = false;
+  document.querySelectorAll("#trends-body-rows tr").forEach((row) => row.classList.toggle("selected-row", row.dataset.term === term));
+  const select = $("#tp-stock");
+  if (!select.options.length) {
+    for (const ticker of dataState.ready) {
+      const option = document.createElement("option");
+      option.value = ticker;
+      option.textContent = ticker;
+      select.append(option);
+    }
+  }
+  if (!trendPreview.ticker || ![...select.options].some((option) => option.value === trendPreview.ticker)) trendPreview.ticker = select.options[0] ? select.options[0].value : null;
+  if (trendPreview.ticker) select.value = trendPreview.ticker;
+  await loadTrendPreview();
+  panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function leadLagArgs(stock, term) {
+  return { lags: stock.lags, correlations: stock.correlation, band: stock.noise_band, ticker: stock.ticker, term };
+}
+
+function leadLagSentence(stock, term) {
+  const ahead = stock.lags.map((lag, index) => ({ lag, value: stock.correlation[index] })).filter((item) => item.lag > 0 && item.value !== null);
+  if (!ahead.length) return `Not enough overlapping weeks between “${term}” and ${stock.ticker} yet.`;
+  const best = ahead.reduce((a, b) => (Math.abs(b.value) > Math.abs(a.value) ? b : a));
+  if (Math.abs(best.value) <= stock.noise_band) {
+    return `No offset stands out from noise: with ${stock.samples} weeks, the noise band is ±${stock.noise_band.toFixed(2)} and the strongest reading when searching comes first is only ${best.value >= 0 ? "+" : ""}${best.value.toFixed(2)} (${best.lag} week${best.lag === 1 ? "" : "s"} later).`;
+  }
+  return `Strongest link when searches come first: ${best.lag} week${best.lag === 1 ? "" : "s"} later, correlation ${best.value >= 0 ? "+" : ""}${best.value.toFixed(2)} — `
+    + `${best.value > 0 ? `weeks with unusually high “${term}” searching were followed by higher ${stock.ticker} returns` : `weeks with unusually high “${term}” searching were followed by lower ${stock.ticker} returns`}. `
+    + `The noise band is ±${stock.noise_band.toFixed(2)} (${stock.samples} weeks), but 4 offsets are checked, so one bar crossing it by chance is not surprising: treat it as a hint to test, not a signal.`;
+}
+
+async function loadTrendPreview() {
+  const term = trendPreview.term;
+  if (!term) return;
+  const request = ++trendPreview.request;
+  $("#tp-title").textContent = `🔍 “${term}” · loading…`;
+  try {
+    const query = new URLSearchParams({ term });
+    if (trendPreview.ticker) query.set("ticker", trendPreview.ticker);
+    const response = await fetch(`/api/trends/series?${query}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not load this search term.");
+    if (request !== trendPreview.request) return;
+    const passed = data.checks.filter((check) => check.ok).length;
+    $("#tp-title").textContent = `🔍 “${term}” · weekly search interest`;
+    $("#tp-subtitle").textContent = `${data.dates.length} weeks from ${data.dates[0]} to ${data.dates[data.dates.length - 1]} · ${passed} of ${data.checks.length} checks passed`;
+    drawTermCharts(data, { interest: $("#tp-interest"), z: $("#tp-z") });
+    const checks = $("#tp-checks");
+    checks.replaceChildren();
+    for (const check of data.checks) {
+      const item = document.createElement("li");
+      item.className = check.ok ? "ok" : "warn";
+      const title = document.createElement("strong");
+      title.textContent = `${check.ok ? "✓" : "⚠"} ${check.label}`;
+      const detail = document.createElement("small");
+      detail.textContent = check.detail;
+      item.append(title, detail);
+      checks.append(item);
+    }
+    const compare = $(".tp-compare");
+    compare.hidden = !data.stock;
+    if (data.stock) {
+      $("#tp-stock-name").textContent = data.stock.ticker;
+      drawWeeklySeries($("#tp-stock-chart"), {
+        dates: data.dates, values: data.stock.close, color: chartColors.actual, label: `${data.stock.ticker} weekly close`,
+        format: (value) => currency.format(value).replace(/\.00$/, ""),
+      });
+      drawLeadLag($("#tp-leadlag"), leadLagArgs(data.stock, term));
+      $("#tp-summary").textContent = leadLagSentence(data.stock, term);
+      $("#tp-summary").className = "chart-summary";
+    }
+  } catch (error) {
+    $("#tp-title").textContent = `“${term}”: ${error.message}`;
+  }
+}
+
+function drawTermCharts(data, boxes) {
+  const usable = (index) => `Usable by the model from ${data.available[index]}`;
+  if (boxes.interest) {
+    drawWeeklySeries(boxes.interest, {
+      dates: data.dates, values: data.value, color: chartColors.predicted, label: "Search interest",
+      format: (value) => value.toFixed(0), extra: usable,
+    });
+  }
+  drawWeeklySeries(boxes.z, {
+    dates: data.dates, values: data.z, color: "#8a70d6", label: "How unusual", height: 170,
+    guides: [{ value: 1, label: "+1 unusually high" }, { value: 0, label: "typical" }, { value: -1, label: "−1 unusually low" }],
+    format: (value) => `${value > 0 ? "+" : ""}${value.toFixed(1)}`, extra: usable,
+  });
 }
 
 function validateInputs() {
@@ -1408,10 +1584,11 @@ function pearson(a, b) {
   return varianceA > 0 && varianceB > 0 ? covariance / Math.sqrt(varianceA * varianceB) : 0;
 }
 
-function dependenceRow(parent, { ticker, value, scale, note, correlation, isSelf, isTerm, tooltip }) {
+function dependenceRow(parent, { ticker, value, scale, note, correlation, isSelf, isTerm, tooltip, rightText, rightClass, onClick, selected }) {
   const row = document.createElement("div");
-  row.className = `dep-row${isSelf ? " self" : ""}${isTerm ? " term" : ""}`;
+  row.className = `dep-row${isSelf ? " self" : ""}${isTerm ? " term" : ""}${onClick ? " clickable" : ""}${selected ? " selected" : ""}`;
   if (tooltip) row.title = tooltip;
+  if (onClick) row.addEventListener("click", onClick);
   const name = document.createElement("strong");
   name.textContent = isTerm ? `🔍 ${ticker}` : ticker;
   const barCell = document.createElement("div");
@@ -1426,8 +1603,9 @@ function dependenceRow(parent, { ticker, value, scale, note, correlation, isSelf
   label.textContent = note;
   barCell.append(bar, label);
   const corr = document.createElement("span");
-  corr.className = `dep-corr ${correlation === undefined ? "" : correlation >= 0 ? "text-good" : "text-bad"}`;
-  corr.textContent = correlation === undefined ? "" : `${correlation >= 0 ? "+" : ""}${correlation.toFixed(2)}`;
+  const signed = correlation === undefined ? "" : correlation >= 0 ? "text-good" : "text-bad";
+  corr.className = `dep-corr ${rightClass !== undefined ? rightClass : signed}`;
+  corr.textContent = rightText !== undefined ? rightText : correlation === undefined ? "" : `${correlation >= 0 ? "+" : ""}${correlation.toFixed(2)}`;
   row.append(name, barCell, corr);
   parent.append(row);
 }
@@ -1515,6 +1693,127 @@ function renderDependence(entry) {
     + (terms.length ? "With many terms and only ~260 weekly points each, some will look important by chance — compare the with/without grades before trusting one." : "");
 }
 
+const contributionState = { term: null, request: 0 };
+
+function renderContribution(entry) {
+  const panel = $("#contribution-panel");
+  const group = ((evaluationState.data && evaluationState.data.members) || []).find((item) => item.context_window === entry.context_window);
+  const dependence = group && group.dependence;
+  const terms = (dependence && dependence.terms) || [];
+  panel.hidden = !terms.length;
+  if (!terms.length) return;
+  const count = dependence.tickers.length;
+  const sources = count + terms.length;
+  const even = 1 / sources;
+  const effect = dependence.term_effect;
+  const averages = terms.map((_, term) => dependence.share.reduce((sum, row) => sum + row[count + term], 0) / count);
+  const totalShare = averages.reduce((sum, value) => sum + value, 0);
+  const evenTotal = terms.length * even;
+  const useful = effect ? effect.per_term.filter((item) => item.relative > 0.001).length : 0;
+  const order = averages.map((_, term) => term).sort((a, b) => averages[b] - averages[a]);
+  if (contributionState.term === null || !terms.includes(contributionState.term)) contributionState.term = terms[order[0]];
+
+  // cards
+  const cards = $("#contribution-cards");
+  cards.replaceChildren();
+  const card = (label, value, detail, className = "") => {
+    const box = document.createElement("div");
+    box.className = `meter-card ${className}`;
+    for (const [tag, text] of [["span", label], ["strong", value], ["small", detail]]) {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      box.append(node);
+    }
+    cards.append(box);
+  };
+  card("SHARE OF ALL PREDICTIONS", percent.format(totalShare), `${terms.length} terms together · an even split would be ${percent.format(evenTotal)} (${(totalShare / evenTotal).toFixed(1)}×)`);
+  if (effect) {
+    const all = effect.all;
+    card("ERROR IF ALL TERMS SHUFFLED", `${all.relative >= 0 ? "+" : ""}${(all.relative * 100).toFixed(2)}%`,
+      `${all.hurt} of ${count} stocks got worse. Positive = the terms were helping.`, all.relative > 0.005 ? "good" : all.relative < 0 ? "bad" : "mixed");
+    card("TERMS THAT HELPED", `${useful} of ${terms.length}`, "terms whose shuffling raised the error at all (some by chance)");
+  }
+  card("MOST RELIED-ON TERM", terms[order[0]], `${percent.format(averages[order[0]])} on average · ${(averages[order[0]] / even).toFixed(1)}× an even share`);
+
+  // verdict
+  const verdict = $("#contribution-verdict");
+  verdict.replaceChildren();
+  const lead = document.createElement("strong");
+  let text;
+  if (!effect) {
+    verdict.className = "verdict mixed";
+    lead.textContent = "Reliance only.";
+    text = ` The search terms made up ${percent.format(totalShare)} of how the predictions moved.`;
+  } else if (effect.all.relative > 0.005 && effect.all.hurt >= 0.6 * count) {
+    verdict.className = "verdict good";
+    lead.textContent = "The model used them, and the error got worse without them.";
+    text = ` Shuffling all ${terms.length} search terms raised the hidden-months error by ${(effect.all.relative * 100).toFixed(2)}% (worse for ${effect.all.hurt} of ${count} stocks). `
+      + "That is a sign they carried real information in this run — but one run can’t confirm it. Repeat it, and compare with the “without Google Trends” run above.";
+  } else if (effect.all.relative < 0.001) {
+    verdict.className = "verdict bad";
+    lead.textContent = "No sign the search terms helped.";
+    text = ` They made up ${percent.format(totalShare)} of how predictions moved (an even split would be ${percent.format(evenTotal)}), but shuffling them did not make the hidden-months error worse (${effect.all.relative >= 0 ? "+" : ""}${(effect.all.relative * 100).toFixed(2)}%). The model leaned on them without that paying off.`;
+  } else {
+    verdict.className = "verdict mixed";
+    lead.textContent = "A small effect, close to noise.";
+    text = ` Shuffling all search terms raised the error by only ${(effect.all.relative * 100).toFixed(2)}% (worse for ${effect.all.hurt} of ${count} stocks). That is within what chance can produce, so don’t read much into it.`;
+  }
+  verdict.append(lead, document.createTextNode(text));
+
+  // term list
+  const list = $("#contribution-terms");
+  list.replaceChildren();
+  const scale = Math.max(...averages, even);
+  for (const term of order) {
+    const change = effect ? effect.per_term[term].relative : null;
+    dependenceRow(list, {
+      ticker: terms[term], value: averages[term], scale, isTerm: true,
+      note: `${percent.format(averages[term])} · ${(averages[term] / even).toFixed(1)}× even`,
+      rightText: change === null ? "" : `${change >= 0 ? "+" : ""}${(change * 100).toFixed(1)}%`,
+      rightClass: change === null ? "" : change > 0.001 ? "text-good" : "muted",
+      tooltip: effect ? `Shuffling “${terms[term]}” changed the error by ${(change * 100).toFixed(2)}% (worse for ${effect.per_term[term].hurt} of ${count} stocks). Positive means it was helping.` : undefined,
+      selected: terms[term] === contributionState.term,
+      onClick: () => { contributionState.term = terms[term]; renderContribution(entry); },
+    });
+  }
+
+  // stocks that lean on the selected term
+  const selected = terms.indexOf(contributionState.term);
+  $("#contribution-term-title").textContent = `Stocks that lean on “${contributionState.term}”`;
+  const stockList = $("#contribution-stocks");
+  stockList.replaceChildren();
+  const byStock = dependence.tickers.map((ticker, index) => ({ ticker, share: dependence.share[index][count + selected], correlation: dependence.trend_correlation[index][selected] }))
+    .sort((a, b) => b.share - a.share).slice(0, 12);
+  const stockScale = Math.max(...byStock.map((item) => item.share), even);
+  for (const item of byStock) {
+    dependenceRow(stockList, {
+      ticker: item.ticker, value: item.share, scale: stockScale,
+      note: `${percent.format(item.share)} · ${(item.share / even).toFixed(1)}× even`, correlation: item.correlation,
+    });
+  }
+  $("#contribution-caveat").textContent =
+    `Measured on ${effect ? effect.samples : dependence.samples} windows from the hidden months, ${effect ? effect.repeats : 1} different shuffles averaged. “If shuffled” is the change in each stock’s mean absolute error, averaged over stocks, when only that term’s values are scrambled across examples; positive means the model needed it. `
+    + "A term with large reliance but no error change was used without paying off. With ~260 weekly points per term, a single positive number can easily be chance — compare across several runs. "
+    + "The right-hand number for stocks is the plain correlation between how unusual the term’s searching was and the stock’s next-5-day return.";
+
+  // charts for the selected term against the stock chosen above
+  drawContributionCharts(contributionState.term, entry.ticker);
+}
+
+async function drawContributionCharts(term, ticker) {
+  const request = ++contributionState.request;
+  try {
+    const response = await fetch(`/api/trends/series?${new URLSearchParams({ term, ticker })}`);
+    const data = await response.json();
+    if (!response.ok || request !== contributionState.request) return;
+    $("#contrib-z-label").textContent = `“${term}”: how unusual the searching was each week (what the model sees)`;
+    drawTermCharts(data, { z: $("#contribution-z") });
+    if (data.stock) drawLeadLag($("#contribution-leadlag"), leadLagArgs(data.stock, term));
+  } catch {
+    /* the charts are a bonus: the tables above already carry the result */
+  }
+}
+
 function selectEvaluation(key) {
   evaluationState.selected = key;
   const entry = evaluationState.entries.find((item) => item.key === key);
@@ -1532,6 +1831,7 @@ function selectEvaluation(key) {
   summary.className = `chart-summary ${better ? "good" : "bad"}`;
   document.querySelectorAll("#evaluation-body tr").forEach((row) => row.classList.toggle("selected-row", row.dataset.key === key));
   renderDependence(entry);
+  renderContribution(entry);
 }
 
 function partialNote(prefix, partial, what) {
@@ -2051,6 +2351,7 @@ function changeViewForStep(name) {
 
 restoreSettings();
 applyTrendsSwitch();
+renderTermGroups();
 switchView("dashboard");
 refreshDataStatus();
 refreshTrendsStatus();
@@ -2086,18 +2387,19 @@ $("#trends-enabled").addEventListener("change", () => {
 });
 $("#trend-terms").addEventListener("input", () => {
   invalidateEvaluation();
+  renderTermGroups();
   scheduleTrendsStatus();
 });
-$("#trends-suggested").addEventListener("click", () => {
-  $("#trend-terms").value = window.SUGGESTED_TERMS.join("\n");
-  invalidateEvaluation();
-  refreshTrendsStatus();
+$("#tp-close").addEventListener("click", () => {
+  $("#trend-preview").hidden = true;
+  document.querySelectorAll("#trends-body-rows tr").forEach((row) => row.classList.remove("selected-row"));
 });
-$("#trends-clear").addEventListener("click", () => {
-  $("#trend-terms").value = "";
-  invalidateEvaluation();
-  refreshTrendsStatus();
+$("#tp-stock").addEventListener("change", (event) => {
+  trendPreview.ticker = event.target.value;
+  loadTrendPreview();
 });
+$("#trends-suggested").addEventListener("click", () => setTerms(window.SUGGESTED_TERMS));
+$("#trends-clear").addEventListener("click", () => setTerms([]));
 $("#trends-fetch").addEventListener("click", () => fetchTrends(false));
 $("#trends-refresh").addEventListener("click", () => fetchTrends(true));
 $("#trends-stop").addEventListener("click", stopTrendsFetch);

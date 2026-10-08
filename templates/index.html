@@ -41,7 +41,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-  <script>window.SUGGESTED_TERMS = {{ trend_terms|tojson }};</script>
+  <script>window.SUGGESTED_TERMS = {{ trend_terms|tojson }}; window.TERM_GROUPS = {{ term_groups|tojson }};</script>
   <script src="{{ url_for('static', filename='charts.js') }}" defer></script>
   <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </head>
@@ -140,13 +140,18 @@
             <label class="ticker-field" for="trend-terms">
               <span>SEARCH TERMS</span>
               <textarea id="trend-terms" rows="5" autocomplete="off" spellcheck="false"></textarea>
-              <small>One per line (or separated by commas), at most 40. Try your own, like a company name — tickers such as “V” or “EL” are ordinary words and give noisy results.</small>
+              <small>One per line (or separated by commas), at most 60. Try your own, like a company name — tickers such as “V” or “EL” are ordinary words and give noisy results.</small>
             </label>
             <div class="preset-row">
               <button class="secondary-button" type="button" id="trends-suggested">Use the suggested list</button>
               <button class="secondary-button" type="button" id="trends-clear">Clear</button>
               <span class="preset-hint" id="trends-term-count"></span>
             </div>
+            <div class="group-head">
+              <h4 class="preview-heading">Add whole groups of related terms</h4>
+              <span class="preset-hint">Click a group’s button to add or remove all of its terms, or click a single term to switch it on or off. “Company names” are searches for big names in your watchlist.</span>
+            </div>
+            <div id="trend-groups" class="group-grid"></div>
             <div id="trends-banner" class="verdict" role="status"></div>
             <div class="control-actions">
               <button class="run-button" type="button" id="trends-fetch"><span class="button-icon" aria-hidden="true">↓</span><span class="button-label">Fetch missing terms</span></button>
@@ -162,6 +167,39 @@
               <thead><tr><th>SEARCH TERM</th><th>WEEKS SAVED</th><th>LAST FETCHED</th><th>STATUS</th></tr></thead>
               <tbody id="trends-body-rows"></tbody>
             </table></div>
+            <div class="table-panel chart-panel data-preview" id="trend-preview" hidden>
+              <div class="table-toolbar">
+                <div><h3 id="tp-title">Search term</h3><p id="tp-subtitle">Weekly search interest</p></div>
+                <button class="text-button" type="button" id="tp-close">Close ✕</button>
+              </div>
+              <div class="preview-grid">
+                <div>
+                  <div class="chart-legend"><span><i style="background:#dd9b35"></i>Weekly search interest (0–100 on Google’s scale for this term)</span></div>
+                  <div id="tp-interest" class="chart-box"></div>
+                  <div class="chart-legend"><span><i style="background:#8a70d6"></i>“How unusual” — what the model actually sees (this week vs the previous 26)</span></div>
+                  <div id="tp-z" class="chart-box"></div>
+                </div>
+                <div>
+                  <h4 class="preview-heading">Data checks</h4>
+                  <ul id="tp-checks" class="check-list"></ul>
+                  <p class="chart-note tp-note">The model only uses a week’s number from the Monday after that week ends. Hover a point to see the date it becomes usable.</p>
+                </div>
+              </div>
+              <div class="tp-compare">
+                <div class="table-toolbar">
+                  <div><h3>Compare with a stock</h3><p>Do searches for this term move before the stock does? A quick look, not a trading signal.</p></div>
+                  <label class="chart-picker"><span>STOCK</span><select id="tp-stock"></select></label>
+                </div>
+                <div class="chart-grid">
+                  <div>
+                    <div class="chart-legend"><span><i style="background:#5388d7"></i><span id="tp-stock-name">Stock</span> weekly closing price</span></div>
+                    <div id="tp-stock-chart" class="chart-box"></div>
+                  </div>
+                  <div><div id="tp-leadlag" class="chart-box chart-box-square"></div></div>
+                </div>
+                <div id="tp-summary" class="chart-summary"></div>
+              </div>
+            </div>
             <p class="chart-note strategy-caveat">Google Trends only gives 5 years of weekly data, so with this on, training uses at most the last ~5 years (minus about 3 months needed to compute the first “how unusual” values). It is an unofficial download that Google can slow down or change, and values are sampled, so a term is fetched once and then kept unchanged.</p>
           </div>
         </section>
@@ -388,6 +426,34 @@
               <tbody id="trends-result-body"></tbody>
             </table></div>
             <p class="chart-note strategy-caveat" id="trends-result-caveat"></p>
+          </div>
+
+          <div class="table-panel chart-panel" id="contribution-panel" hidden>
+            <div class="table-toolbar">
+              <div><h3>How did the Google data contribute?</h3><p>Two different measures. <strong>Reliance</strong> is how much the predictions move when a search term is shuffled. <strong>If shuffled</strong> is whether the hidden-months error actually got worse when it was — reliance alone can be noise, a worse error is evidence the term helped.</p></div>
+            </div>
+            <div id="contribution-verdict" class="verdict" role="status"></div>
+            <div id="contribution-cards" class="meter-cards contrib-cards"></div>
+            <div class="dep-grid">
+              <div>
+                <h4 class="preview-heading">Search terms, most relied on first <span class="preset-hint">— click one</span></h4>
+                <div class="dep-head"><span>TERM</span><span>RELIANCE · SHARE OF ALL PREDICTIONS</span><span>IF SHUFFLED</span></div>
+                <div id="contribution-terms" class="dep-list"></div>
+              </div>
+              <div>
+                <h4 class="preview-heading" id="contribution-term-title">Stocks that lean on this term</h4>
+                <div class="dep-head"><span>STOCK</span><span>SHARE OF ITS PREDICTION</span><span>CORR. NEXT 5 DAYS</span></div>
+                <div id="contribution-stocks" class="dep-list"></div>
+              </div>
+            </div>
+            <div class="chart-grid contrib-charts">
+              <div>
+                <div class="chart-legend"><span><i style="background:#8a70d6"></i><span id="contrib-z-label">How unusual</span></span></div>
+                <div id="contribution-z" class="chart-box"></div>
+              </div>
+              <div><div id="contribution-leadlag" class="chart-box chart-box-square"></div></div>
+            </div>
+            <p class="chart-note strategy-caveat" id="contribution-caveat"></p>
           </div>
 
           <div class="table-panel chart-panel" id="subset-panel" hidden>

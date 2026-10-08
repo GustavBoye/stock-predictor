@@ -7,6 +7,8 @@ import pandas as pd
 
 from trends import (
     DEFAULT_TERMS,
+    MAX_TERMS,
+    TERM_GROUPS,
     RateLimited,
     TrendsCache,
     TrendsError,
@@ -37,12 +39,21 @@ class TrendsTests(unittest.TestCase):
     def test_default_terms_are_valid_and_within_the_limit(self):
         self.assertEqual(normalize_terms(DEFAULT_TERMS), DEFAULT_TERMS)
 
+    def test_every_suggested_group_term_is_valid_and_unique(self):
+        every = [term for group in TERM_GROUPS.values() for term in group["terms"]]
+        self.assertEqual(normalize_terms(every[:MAX_TERMS]), every[:MAX_TERMS])
+        self.assertEqual(len(every), len({term.lower() for term in every}), "a term appears in two groups")
+        self.assertGreaterEqual(len(TERM_GROUPS), 8)
+        self.assertTrue(all(group["description"] and len(group["terms"]) >= 4 for group in TERM_GROUPS.values()))
+        union = {term.lower() for term in every}
+        self.assertTrue(all(term.lower() in union for term in DEFAULT_TERMS), "the starter list should come from the groups")
+
     def test_term_cleaning_dedupes_and_rejects_bad_input(self):
         self.assertEqual(normalize_terms(" Recession,\nrecession ;  gold   price "), ["Recession", "gold price"])
         with self.assertRaises(ValueError):
             normalize_terms("fine, <script>")
         with self.assertRaises(ValueError):
-            normalize_terms([f"term {number}" for number in range(41)])
+            normalize_terms([f"term {number}" for number in range(MAX_TERMS + 1)])
 
     def test_a_weeks_value_is_only_used_from_the_monday_after_it_ends(self):
         weekly = pd.DataFrame({"x": np.arange(1.0, 21.0)}, index=pd.date_range("2024-01-07", periods=20, freq="7D"))

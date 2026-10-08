@@ -24,17 +24,67 @@ import pandas as pd
 
 from data_cache import CACHE_PATH
 
+# Starter selection: a compact mix from the groups below (this is what the list starts as).
 DEFAULT_TERMS = [
-    # fear and macro
-    "recession", "inflation", "layoffs", "unemployment", "interest rates", "mortgage rates",
+    "recession", "inflation", "layoffs", "unemployment", "interest rates", "fed rate cut", "mortgage rates",
     "stock market crash", "financial crisis", "bankruptcy", "tariffs",
-    # money and commodities
     "gold price", "oil price", "gas prices", "bitcoin", "housing market", "buy stocks",
-    # themes that match the watchlist
-    "AI", "ChatGPT", "electric vehicle", "solar panels", "nuclear power", "weight loss drug",
+    "AI", "ChatGPT", "semiconductor", "electric vehicle", "solar panels", "nuclear power", "weight loss drug",
 ]
+
+# Ready-made groups for the one-click "add" buttons in Step 1, matched to what the default watchlist holds.
+TERM_GROUPS = {
+    "Fear & macro": {
+        "description": "Worry about the economy and rates. Tends to move banks, retailers and cyclical stocks together.",
+        "terms": ["recession", "inflation", "layoffs", "unemployment", "interest rates", "fed rate cut", "mortgage rates",
+                  "stock market crash", "financial crisis", "bank run", "bankruptcy", "tariffs", "debt ceiling",
+                  "government shutdown"],
+    },
+    "Markets & investing": {
+        "description": "How much ordinary people are paying attention to investing. Possibly relevant to everything.",
+        "terms": ["buy stocks", "stock market", "stock market today", "dividend stocks", "short selling", "margin call",
+                  "earnings report", "IPO", "ETF"],
+    },
+    "Commodities & energy": {
+        "description": "Gold, copper, oil, uranium, lithium and solar: the miners, producers and clean-energy names in your list.",
+        "terms": ["gold price", "silver price", "copper price", "oil price", "gas prices", "natural gas", "uranium",
+                  "lithium", "nuclear power", "solar panels", "wind energy", "electricity bill"],
+    },
+    "Tech & AI": {
+        "description": "Semiconductors, software, AI and electric-vehicle makers (NVDA, AMD, MSFT, TSLA and friends).",
+        "terms": ["AI", "ChatGPT", "artificial intelligence", "semiconductor", "chip shortage", "data center",
+                  "cybersecurity", "cloud computing", "electric vehicle", "self driving", "iPhone"],
+    },
+    "Health & pharma": {
+        "description": "Drug makers, biotech and insurers (LLY, AZN, GILD, UNH, MOH, CNC …).",
+        "terms": ["weight loss drug", "Ozempic", "vaccine", "FDA approval", "cancer treatment", "clinical trial",
+                  "health insurance", "medicare"],
+    },
+    "Consumer & travel": {
+        "description": "Spending, credit and travel: restaurants, retailers, airlines and card companies.",
+        "terms": ["black friday", "restaurant", "flight tickets", "hotel booking", "car prices", "used cars",
+                  "student loans", "credit card debt", "rent prices"],
+    },
+    "Crypto": {
+        "description": "Crypto interest, a proxy for risk appetite.",
+        "terms": ["bitcoin", "ethereum", "crypto crash", "coinbase"],
+    },
+    "Housing": {
+        "description": "Housing and real estate, relevant to banks and property stocks.",
+        "terms": ["housing market", "home prices", "real estate", "foreclosure"],
+    },
+    "Geopolitics & defense": {
+        "description": "Conflict and sanctions: defense, energy and commodity stocks.",
+        "terms": ["war", "sanctions", "defense spending", "china taiwan", "middle east", "oil embargo"],
+    },
+    "Company names": {
+        "description": "Searches for big names in your watchlist. Use names, not tickers: tickers like V or EL are ordinary words.",
+        "terms": ["nvidia", "microsoft", "amd", "intel", "tesla", "amazon", "netflix", "instagram", "google", "boeing",
+                  "paypal", "mcdonalds", "walmart", "exxon"],
+    },
+}
 TERM_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 '&.\-]{1,49}$")
-MAX_TERMS = 40
+MAX_TERMS = 60
 FEATURE_WINDOW_WEEKS = 26
 FEATURE_MIN_WEEKS = 13
 STALE_AFTER_DAYS = 7

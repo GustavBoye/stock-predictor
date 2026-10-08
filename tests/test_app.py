@@ -224,6 +224,25 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(states, {"recession": "saved", "inflation": "missing"})
         self.assertEqual(response.json["counts"]["missing"], 1)
         self.assertGreater(len(response.json["suggested"]), 10)
+        self.assertIn("Commodities & energy", response.json["groups"])
+
+    def test_trend_series_endpoint_returns_charts_checks_and_a_lead_lag_correlation(self):
+        cache = self.trends_cache_with(["recession"], weeks=200)
+        with patch("app.trends_cache", cache), patch("app.price_history_cache.load", return_value=make_history(days=1400)):
+            response = self.client.get("/api/trends/series?term=recession&ticker=AAPL")
+            missing = self.client.get("/api/trends/series?term=inflation")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json
+        self.assertEqual(len(data["dates"]), 200)
+        self.assertEqual(len(data["z"]), 200)
+        self.assertIsNone(data["z"][0])  # no score until 13 weeks of history exist
+        self.assertEqual(data["available"][0], (pd.Timestamp(data["dates"][0]) + pd.Timedelta(days=7)).strftime("%Y-%m-%d"))
+        self.assertEqual(len(data["checks"]), 4)
+        self.assertEqual(data["stock"]["lags"], list(range(-4, 5)))
+        self.assertEqual(len(data["stock"]["correlation"]), 9)
+        self.assertGreater(data["stock"]["samples"], 60)
+        self.assertEqual(missing.status_code, 404)
 
     def test_trends_fetch_runs_as_a_job_and_only_requests_missing_terms(self):
         cache = self.trends_cache_with(["recession"])
@@ -268,6 +287,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertTrue(response["trends"]["compare"])
         self.assertEqual(response["members"][0]["dependence"]["terms"], ["recession", "gold price"])
         self.assertEqual(len(response["members"][0]["dependence"]["share"][0]), 3 + 2)
+        self.assertEqual(len(response["members"][0]["dependence"]["term_effect"]["per_term"]), 2)
         self.assertEqual(response["baseline"][0]["test_samples"], response["results"][0]["test_samples"])
 
     def test_evaluation_refuses_to_start_when_trend_terms_are_not_saved(self):
