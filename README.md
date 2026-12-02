@@ -64,6 +64,8 @@ app.py (Flask) ─ validation, data status/preview, job runner (evaluate / final
    - **Per-member control:** each member row has **Stop & keep best** (end it now, keep its best weights) and **Discard** (drop it from the ensemble, also possible before it starts). The training settings also offer **auto-skip**: a member whose best validation loss is still above a limit (1.00 down to 0.95) after 5–24 epochs, or that ends above it, is discarded.
    - **Live view:** progress bar with ETA, the member currently training and its epoch, learning curves (validation and training loss, kept epoch marked) and a list of members with their random architectures.
    - **Results:** a verdict, summary cards and the **best-picks simulation** (top-K vs all stocks vs bottom-K vs hindsight, with a $10,000 growth curve). Per stock: predicted vs actual line and scatter charts. Across stocks: a best-to-worst bar chart and a details table.
+Every step can be opened at any time, and **Step 4 can be run without Step 3** (it just notes that no hidden-months grade backs the forecasts). Missing prerequisites are explained when you press a run button, not by blocking navigation.
+
 4. **Train final.** Each member finds its stopping epoch on a random split, then retrains from scratch on **all** data for that many epochs. The same live view is shown, followed by a ranked bar chart of every stock's forecast and a table.
 
 ### Google Trends (optional, off by default)
@@ -97,11 +99,10 @@ A switch in Step 1 adds weekly Google search interest for chosen terms (e.g. "re
 
 ## 6. Run locally
 
+Double-click `start.bat` to run the app. On first launch, it creates `.venv` and installs the dependencies; later launches reuse that environment. If you update `requirements.txt`, update the environment with:
+
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python app.py
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 Open <http://127.0.0.1:5000>. Settings and the watchlist are remembered in the browser. Price data lives in `data/market_data.sqlite3` (git-ignored).

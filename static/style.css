@@ -539,3 +539,6 @@ tr:hover td { background: #fbfdfc; }
 #dep-target .dep-row, #contribution-terms .dep-row,
 .dep-grid > div:has(#contribution-terms) .dep-head { grid-template-columns: 138px minmax(0, 1fr) 62px; }
 #dep-target .dep-row strong, #contribution-terms .dep-row strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.trends-setup-link { margin: 6px 1px 0; }
+.trends-setup-link .text-button { color: #167851; text-decoration: underline; }

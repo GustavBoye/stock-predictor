@@ -274,6 +274,7 @@
                 <label class="refresh-option"><input type="checkbox" checked data-field="volume"><span class="custom-check"></span><span>Volume</span></label>
                 <label class="refresh-option"><input type="checkbox" checked data-field="high"><span class="custom-check"></span><span>High</span></label>
                 <label class="refresh-option"><input type="checkbox" checked data-field="low"><span class="custom-check"></span><span>Low</span></label>
+                <label class="refresh-option trends-field"><input type="checkbox" id="trends-field"><span class="custom-check"></span><span>Google Trends<small id="trends-field-note">Off. Adds search interest for terms like “recession” as extra inputs.</small></span></label>
               </div>
               <div class="settings-grid spaced">
                 <label class="setting-field"><span>CONTEXT WINDOWS (TRADING DAYS)</span><input id="context-windows" value="32" inputmode="numeric" autocomplete="off"><small>How many past days each example shows. Comma-separated, 8–120, up to 5; a separate ensemble per window. Notebook: 32.</small><small id="context-warning" class="field-error" hidden></small></label>
@@ -281,6 +282,7 @@
               </div>
               <p id="channel-summary" class="inline-explainer"></p>
               <p id="trends-step2-note" class="trends-note" hidden></p>
+              <p class="preset-hint trends-setup-link">Choose the search terms and download them in <button class="text-button" type="button" data-next-step="dashboard">Step 1 → Google Trends</button>.</p>
             </section>
 
             <section class="settings-card">
@@ -336,7 +338,7 @@
               <div class="settings-grid">
                 <label class="setting-field"><span>VALIDATION PER MEMBER</span><select id="validation-fraction"><option value="0.1">10% random</option><option value="0.2" selected>20% random</option><option value="0.3">30% random</option><option value="0.35">35% random (notebook size)</option></select><small>A fresh random sample for every member.</small></label>
                 <label class="setting-field"><span>EARLY-STOP PATIENCE</span><select id="patience"><option value="4">4 epochs</option><option value="8">8 epochs</option><option value="16" selected>16 epochs</option><option value="32">32 epochs (notebook)</option></select></label>
-                <label class="setting-field"><span>MAX EPOCHS</span><select id="max-epochs"><option value="30">30</option><option value="60">60</option><option value="100" selected>100</option><option value="200">200</option></select></label>
+                <label class="setting-field"><span>MAX EPOCHS</span><select id="max-epochs"><option value="30">30</option><option value="60">60</option><option value="100" selected>100</option><option value="200">200</option><option value="300">300</option><option value="500">500</option><option value="1000">1000</option></select><small>Early stopping usually ends training long before this limit; higher values only matter with a large patience.</small></label>
                 <label class="setting-field"><span>BATCH SIZE</span><select id="batch-size"><option value="6">6 (notebook, slow)</option><option value="16">16</option><option value="32" selected>32</option><option value="64">64 · fastest</option></select></label>
                 <label class="setting-field"><span>LEARNING RATE (ADAMW)</span><select id="learning-rate"><option value="0.0003">0.0003</option><option value="0.001" selected>0.001 (notebook)</option><option value="0.003">0.003</option></select></label>
                 <label class="setting-field"><span>AUTO-SKIP WEAK MEMBERS</span><select id="skip-threshold"><option value="0" selected>Off</option><option value="1">Best validation loss above 1.00</option><option value="0.99">Best validation loss above 0.99</option><option value="0.98">Best validation loss above 0.98</option><option value="0.97">Best validation loss above 0.97</option><option value="0.96">Best validation loss above 0.96</option><option value="0.95">Best validation loss above 0.95</option></select><small>A member is discarded, and left out of the ensemble, when its best validation loss is still above this limit. Around 1.00 means no better than predicting the average change, so that member has learned nothing.</small></label>
@@ -546,6 +548,7 @@
         </section>
         <section class="settings-card">
           <div class="settings-card-title"><span class="settings-icon mint-icon">04</span><div><h2>Final training</h2><p>Same settings as the test you ran in Step 3. No accuracy is claimed for these models; the grade from Step 3 is your best estimate.</p></div></div>
+          <div id="final-skip-note" class="verdict mixed" role="status" hidden></div>
           <div class="final-config" id="final-config">Using the selected watchlist and model settings.</div>
           <button class="run-button" type="button" id="train-final"><span class="button-label">Train final ensemble</span><span aria-hidden="true">→</span></button>
           <div id="final-status" class="request-status" role="status" aria-live="polite"></div>

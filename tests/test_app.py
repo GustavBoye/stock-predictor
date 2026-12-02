@@ -186,6 +186,12 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/jobs/{started_id}/skip", json={"member": 0}).status_code, 400)
         self.assertEqual(self.client.post("/api/jobs/nope/skip", json={"context_window": 16, "member": 1, "action": "explode"}).status_code, 400)
 
+    def test_more_max_epoch_options_are_accepted(self):
+        for epochs in (300, 500, 1000):
+            self.assertEqual(parse_model_options({"max_epochs": epochs})["training"]["max_epochs"], epochs)
+        with self.assertRaises(ValueError):
+            parse_model_options({"max_epochs": 400})
+
     def test_auto_skip_settings_are_validated(self):
         self.assertEqual(parse_model_options({"skip_threshold": 0.98, "skip_after_epochs": 10})["training"]["skip_threshold"], 0.98)
         with self.assertRaises(ValueError):

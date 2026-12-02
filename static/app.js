@@ -401,6 +401,7 @@ function applyTrendsSwitch() {
     ? "On: the search terms below are downloaded from Google once, saved on this computer, and added as extra input channels in Steps 3 and 4. Switch it off at any time to go back to prices and volumes only."
     : "Adds how much people search for words like “recession” or “layoffs” as extra inputs next to the stock prices, so the model can look for early signals. Off by default — while it is off, nothing in Steps 2–4 changes.";
   $("#trends-compare-field").hidden = !on;
+  $("#trends-field").checked = on;
 }
 
 function scheduleTrendsStatus() {
@@ -1124,6 +1125,9 @@ function onSettingsChanged() {
   trendsNote.textContent = trendsEnabled()
     ? (trendsProblem() || `Google Trends is on: ${terms} search term${terms === 1 ? " is" : "s are"} added as extra input channels, scored as “how unusual is searching this week”. Change this in Step 1.`)
     : "";
+  $("#trends-field-note").textContent = !trendsEnabled()
+    ? "Off. Adds search interest for terms like “recession” as extra inputs."
+    : trendsProblem() ? "On, but the terms need to be set up in Step 1." : `On · ${terms} search term${terms === 1 ? "" : "s"} added as inputs.`;
   $("#setup-trends").textContent = trendsEnabled() ? (trendsProblem() ? "Needs data" : `On · ${terms} term${terms === 1 ? "" : "s"}`) : "Off";
   renderArchitecture(settings);
 
@@ -1168,6 +1172,7 @@ function onSettingsChanged() {
     `${stocks} stocks${terms ? ` + ${terms} Google Trends terms` : ""} · ${windows.join(", ")}-day context · ${settings.ensemble_members} members · ${settings.horizon}-day forecast · ${durationRange(fast * 1.6 / (settings.trends_compare ? 2 : 1), slow * 1.6 / (settings.trends_compare ? 2 : 1))} (each member also retrains on all data)`;
   saveSettings();
   scheduleSummary();
+  updateFinalNote();
 }
 
 function evaluationFingerprint() {
@@ -1176,6 +1181,7 @@ function evaluationFingerprint() {
 
 function invalidateEvaluation() {
   localStorage.removeItem(evaluatedSnapshotKey);
+  updateFinalNote();
   $("#evaluation-results").hidden = true;
 }
 
@@ -1564,6 +1570,7 @@ function evaluateModels() {
         ? `Done. ${data.failures.length} stock${data.failures.length === 1 ? " was" : "s were"} left out (listed above). The grade is below.`
         : "Done. The hidden months were never used for training — the grade is below.");
       localStorage.setItem(evaluatedSnapshotKey, evaluationFingerprint());
+      updateFinalNote();
       $("#evaluation-results").scrollIntoView({ behavior: "smooth", block: "start" });
     },
   });
@@ -2237,10 +2244,6 @@ function trainFinal() {
     showError("final-status", problem);
     return;
   }
-  if (localStorage.getItem(evaluatedSnapshotKey) !== evaluationFingerprint()) {
-    showError("final-status", "Run the Step 3 test with these exact stocks and settings first.");
-    return;
-  }
   $("#final-failures").hidden = true;
   $("#final-results").hidden = true;
   runJob({
@@ -2255,7 +2258,9 @@ function trainFinal() {
     onFinished: (data) => {
       renderErrors("final-failures", data.failures);
       renderFinal(data);
-      setStatus("final-status", "Final ensemble trained on all available history. Forecasts are below.");
+      setStatus("final-status", localStorage.getItem(evaluatedSnapshotKey) === evaluationFingerprint()
+        ? "Final ensemble trained on all available history. Forecasts are below."
+        : "Final ensemble trained on all available history. Step 3 wasn't run for these settings, so there is no hidden-months grade behind these forecasts.");
       updateCacheStatus(data.cache);
       $("#final-results").scrollIntoView({ behavior: "smooth", block: "start" });
     },
@@ -2333,18 +2338,25 @@ function switchView(name) {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
+// Every step can be opened from anywhere. Missing prerequisites are explained where they matter
+// (a note at the top of the step, and a clear message when you press its run button) - never by blocking.
 function changeViewForStep(name) {
-  if ((name === "settings" || name === "evaluation") && dataState.ready.length < 2) {
-    showError("request-status", "At least two stocks need saved data before continuing. Fetch the missing data above.");
-    switchView("dashboard");
-    return;
-  }
-  if (name === "final" && localStorage.getItem(evaluatedSnapshotKey) !== evaluationFingerprint()) {
-    showError("evaluation-status", "Run the test in Step 3 with the current stocks and settings before final training.");
-    switchView("evaluation");
-    return;
-  }
   switchView(name);
+  updateFinalNote();
+}
+
+function updateFinalNote() {
+  const note = $("#final-skip-note");
+  const tested = localStorage.getItem(evaluatedSnapshotKey) === evaluationFingerprint();
+  note.hidden = tested;
+  if (tested) return;
+  note.replaceChildren();
+  const lead = document.createElement("strong");
+  lead.textContent = "Step 3 hasn't been run for these exact settings.";
+  note.append(lead, document.createTextNode(
+    " You can train anyway — no hidden-months grade will back these forecasts, so you are trusting the setup without a test. "
+    + "Changing any stock, input or model setting after a test also lands here.",
+  ));
 }
 
 // ------------------------------------------------------------------ wiring
@@ -2380,6 +2392,10 @@ $("#period").addEventListener("change", () => {
   refreshDataStatus();
 });
 $("#draw-samples").addEventListener("click", drawSamples);
+$("#trends-field").addEventListener("change", (event) => {
+  $("#trends-enabled").checked = event.target.checked;
+  $("#trends-enabled").dispatchEvent(new Event("change"));
+});
 $("#trends-enabled").addEventListener("change", () => {
   applyTrendsSwitch();
   invalidateEvaluation();
